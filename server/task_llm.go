@@ -18,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/llmroute"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -163,6 +164,9 @@ type taskLLMSelection struct {
 	// retry holds the retry parameters resolved for the profile selected this time (profile override → global policy → built-in default).
 	// Same-provider safe-window retries follow it, so switching profiles switches the retry cadence.
 	retry agent.RetryConfig
+	// route labels the calls made on this selection in llm_usage / llm_records
+	// (source and declared locality of the selected profile; llm_routing.go).
+	route db.LLMRouteTag
 }
 
 // llmProfilePin carries a per-run chain-head override through the call stack
@@ -236,10 +240,29 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
+	// LLM privacy (llm_routing.go): under local_only only declared-local
+	// profiles receive this task's data. unrestricted and remote_allowed leave
+	// every step below exactly as it was.
+	policy, err := r.s.taskLLMPrivacy(taskNum)
+	if err != nil {
+		return taskLLMSelection{}, err
+	}
+	localOnly := policy == llmroute.LocalOnly
 	if prov, cfg, id, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		sel.provider, sel.retry = prov, cfg.Retry
-		sel.healthProfileID = healthIDFor(prov, id)
-		return sel, nil
+		// A binding to a profile that is not local is skipped for this task
+		// (it still applies to every other task); the role falls through to
+		// the task chain or the global profile, which pass the same check.
+		if !localOnly || r.s.llmDataAllowed(policy, id) {
+			if localOnly {
+				prov = r.s.localOnlyProvider(id, prov, cfg)
+			}
+			if prov != nil {
+				sel.provider, sel.retry = prov, cfg.Retry
+				sel.healthProfileID = healthIDFor(prov, id)
+				sel.route = r.s.routeTag(llmRouteSourceAgentBinding, id)
+				return sel, nil
+			}
+		}
 	}
 	if len(pt.LLMProfileIDs) > 0 {
 		if pt.ActiveLLMProfileID == nil {
@@ -251,21 +274,63 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 				sel.profileID = pin
 			}
 		}
+		if localOnly && !r.s.llmDataAllowed(policy, sel.profileID) {
+			// Blocked like an exhausted chain: work parks (intents blocked
+			// on LLM quota) until the operator fixes the chain or the policy
+			// and saves the task's LLM settings.
+			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: r.s.privacyError("task "+r.taskID, sel.profileID)}
+		}
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
 		sel.provider, sel.retry = prov, cfg.Retry
 		sel.healthProfileID = sel.profileID // chain selections never go through the Pool
+		sel.route = r.s.routeTag(llmRouteSourceTaskChain, sel.profileID)
 		return sel, nil
 	}
 	prov, cfg, id, ok := r.s.globalProviderWithProfile()
 	if !ok {
 		return sel, fmt.Errorf("task %s has no available fallback LLM provider: %w", r.taskID, agent.ErrGoalDecompositionNoProvider)
 	}
+	if localOnly {
+		if !r.s.llmDataAllowed(policy, id) {
+			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: r.s.privacyError("task "+r.taskID, id)}
+		}
+		if prov = r.s.localOnlyProvider(id, prov, cfg); prov == nil {
+			return sel, fmt.Errorf("task %s: the local global LLM profile #%d could not be built", r.taskID, id)
+		}
+	}
 	sel.provider, sel.retry = prov, cfg.Retry
 	sel.healthProfileID = healthIDFor(prov, id)
+	sel.route = r.s.routeTag(llmRouteSourceGlobal, id)
 	return sel, nil
+}
+
+// allowedBinding is agentBindingProvider filtered by the task's privacy
+// policy: a binding to a profile that is not local does not apply to a
+// local_only task. The read-only config mirrors (activeCfg, CompactionWindow,
+// taskRuntimeAvailable) use it so they agree with currentFor.
+func (s *Server) allowedBinding(agentKey string, policy llmroute.Policy) (llm.Provider, agent.Config, int64, bool) {
+	prov, cfg, id, ok := s.agentBindingProvider(agentKey)
+	if !ok || !s.llmDataAllowed(policy, id) {
+		return nil, agent.Config{}, 0, false
+	}
+	return prov, cfg, id, true
+}
+
+// taskPolicyOrUnrestricted reads a task's effective policy for the
+// best-effort mirrors; a read error reads as local_only (fail closed).
+func (s *Server) taskPolicyOrUnrestricted(taskID string) llmroute.Policy {
+	num, err := parseTaskID(taskID)
+	if err != nil || s.m == nil || s.m.pg == nil {
+		return llmroute.Unrestricted
+	}
+	p, err := s.taskLLMPrivacy(num)
+	if err != nil {
+		return llmroute.LocalOnly
+	}
+	return p
 }
 
 // activeCfg resolves the task's currently-active LLM config, mirroring current()'s
@@ -282,7 +347,7 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if _, cfg, _, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, _, ok := r.s.allowedBinding(r.agentKey, r.s.taskPolicyOrUnrestricted(r.taskID)); ok {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
@@ -410,7 +475,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		// fails as a whole — no partially delivered output — so any transient failure can be retried verbatim.
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		for attempt := 0; ; attempt++ {
-			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
+			msg, sr, usage, callErr = selection.provider.Complete(llmrec.WithRoute(ctx, selection.route), req)
 			total.Add(usage)
 			if hooks.recordHealth != nil {
 				hooks.recordHealth(ctx, selection.healthProfileID, false, false, callErr)
@@ -520,7 +585,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				pending = nil
 				streamErr = nil
 				attemptUsage = llm.Usage{}
-				for event, err := range selection.provider.Stream(ctx, req) {
+				for event, err := range selection.provider.Stream(llmrec.WithRoute(ctx, selection.route), req) {
 					if err != nil {
 						streamErr = err
 						break
@@ -724,7 +789,7 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, _, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, _, ok := r.s.allowedBinding(r.agentKey, r.s.taskPolicyOrUnrestricted(r.taskID)); ok {
 		return cfg.CompactionWindow()
 	}
 	taskNum, err := parseTaskID(r.taskID)
@@ -809,16 +874,20 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 		return false
 	}
 	state := t.llmStateSnapshot()
+	policy := s.taskPolicyOrUnrestricted(t.ID)
 	unboundReady := false
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID != nil {
 			_, _, unboundReady = s.providerForProfile(*state.ActiveID)
+			unboundReady = unboundReady && s.llmDataAllowed(policy, *state.ActiveID)
 		}
 	} else {
-		_, _, unboundReady = s.globalProvider()
+		var id int64
+		_, _, id, unboundReady = s.globalProviderWithProfile()
+		unboundReady = unboundReady && s.llmDataAllowed(policy, id)
 	}
 	for _, key := range agentKeys {
-		if _, _, _, ok := s.agentBindingProvider(key); ok {
+		if _, _, _, ok := s.allowedBinding(key, policy); ok {
 			continue
 		}
 		if !unboundReady {
@@ -848,8 +917,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFindingRecorder(s.evidenceStore())
-	wk.SetTriageClient(s.triageClient()) // advisory dedup on report_finding (nil = off)
-	s.applyTriageThreshold()             // stored suppression threshold (cheap, idempotent)
+	triage := s.triageClientForTask(t)
+	wk.SetTriageClient(triage) // advisory dedup on report_finding (nil = off)
+	s.applyTriageThreshold()   // stored suppression threshold (cheap, idempotent)
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
 	wk.SetNonStreaming(workerRuntime.nonStreaming) // per the task's currently active profile streaming switch (read every turn)
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // as above, the output cap also follows the currently active profile
@@ -863,7 +933,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetConstraintInject(s.constraintInjectWorker) // operation-constraint injection into the worker (configurable, on by default)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
-	pl.SetTriageClient(s.triageClient()) // the planner registers findings too (wrap-up paths)
+	pl.SetTriageClient(triage) // the planner registers findings too (wrap-up paths)
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)

@@ -25,6 +25,9 @@ type LLMUsage struct {
 	CacheRead     int    `json:"cache_read"`
 	CacheWrite    int    `json:"cache_write"`
 	Status        string `json:"status"` // ok | error
+	// Route is the LLM routing tag of the call (llm_routing.go); zero for calls
+	// made before routing existed or outside any routed path.
+	Route LLMRouteTag `json:"route"`
 }
 
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist,
@@ -59,11 +62,24 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 	if u.ExplorationID > 0 {
 		expID = u.ExplorationID
 	}
-	_, err := d.Exec(`
+	if u.Route.IsZero() {
+		// The historical statement, byte for byte: an untagged call does not
+		// depend on the routing columns.
+		_, err := d.Exec(`
 INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
 VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
+			u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
+			u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+		return err
+	}
+	_, err := d.Exec(`
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status,
+    route_job, route_source, route_locality, route_decision_id)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,
+    NULLIF($12,''),NULLIF($13,''),NULLIF($14,''),NULLIF($15,0))`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status,
+		u.Route.Job, u.Route.Source, u.Route.Locality, u.Route.DecisionID)
 	return err
 }
 

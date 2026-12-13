@@ -33,6 +33,7 @@ import (
 	"github.com/Autumn-27/artex/llmpolicy"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/llmroute"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/server/perm"
 	"github.com/Autumn-27/artex/traffic"
@@ -154,6 +155,13 @@ type Server struct {
 	// so edits take effect.
 	profMu         sync.Mutex
 	profChatAgents map[int64]*agent.ChatAgent // per-profile ChatAgent cache (chat page)
+	// profLocalChatAgents is the same cache for conversations under the
+	// local_only privacy policy: their pool keeps only local members.
+	profLocalChatAgents map[int64]*agent.ChatAgent
+
+	// llmRouting holds the LLM routing caches and the remote review slots
+	// (llm_routing.go).
+	llmRouting llmRoutingState
 
 	// provByProfile caches ONE provider per LLM profile id so every agent bound or
 	// pinned to the same profile shares a single provider instance — hence one rate
@@ -709,6 +717,11 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 // picked a valid profile still got rejected with "LLM not configured" when no global
 // config was active.
 func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
+	// LLM privacy (llm_routing.go): a local_only conversation resolves only to
+	// declared-local profiles; every other policy keeps the precedence below.
+	if s.conversationLocalOnly(c) {
+		return s.resolveLocalChatAgent(c)
+	}
 	ca := s.chatAgentRef()
 	if eff := s.effectiveProfileForAgent(c.AgentKey, c.LLMProfileID); eff != nil {
 		if pa := s.chatAgentForProfile(*eff); pa != nil {
@@ -812,7 +825,9 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 func (s *Server) invalidateProfileAgents() {
 	s.profMu.Lock()
 	s.profChatAgents = map[int64]*agent.ChatAgent{}
+	s.profLocalChatAgents = nil
 	s.profMu.Unlock()
+	s.llmRouting.invalidateLocality()
 	s.provCacheMu.Lock()
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
@@ -916,6 +931,8 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/tasks/{id}/extend", perm.Authenticated, s.extendTaskHandler)
 	s.handle(mux, "PUT /api/tasks/{id}/llm", perm.Authenticated, s.updateTaskLLMProfiles)
 	s.handle(mux, "GET /api/tasks/{id}/llm/resolution", perm.Authenticated, s.taskLLMResolutionHandler)
+	s.handle(mux, "GET /api/tasks/{id}/llm/privacy", perm.Authenticated, s.getTaskLLMPrivacy)
+	s.handle(mux, "PUT /api/tasks/{id}/llm/privacy", perm.Authenticated, s.putTaskLLMPrivacy)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/control", perm.Authenticated, s.controlIntent)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/messages", perm.Authenticated, s.sendWorkerMessage)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/rerun", perm.Authenticated, s.rerunIntent)    // rerun one blocked/exhausted/stopped intent
@@ -1029,6 +1046,8 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/conversations/delete/batch", perm.Authenticated, s.pgDeleteConversationsBatch)
 	s.handle(mux, "PATCH /api/conversations/{id}", perm.Authenticated, s.pgRenameConversation)
 	s.handle(mux, "PATCH /api/conversations/{id}/profile", perm.Authenticated, s.pgUpdateConversation)
+	s.handle(mux, "GET /api/conversations/{id}/llm/privacy", perm.Authenticated, s.getConversationLLMPrivacy)
+	s.handle(mux, "PUT /api/conversations/{id}/llm/privacy", perm.Authenticated, s.putConversationLLMPrivacy)
 	s.handle(mux, "DELETE /api/conversations/{id}", perm.Authenticated, s.pgDeleteConversation)
 	s.handle(mux, "GET /api/conversations/{id}/messages", perm.Authenticated, s.pgConversationMessages)
 	s.handle(mux, "POST /api/conversations/{id}/messages", perm.Authenticated, s.pgSendConversationMessage)
@@ -1108,6 +1127,14 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/llm/claude-usage", perm.Authenticated, s.getClaudeUsage) // Claude subscription windows (dashboard panel)
 	s.handle(mux, "POST /api/llm/retry-policy", perm.Authenticated, s.pgSaveLLMRetryPolicy)
 	s.handle(mux, "GET /api/llm/pool", perm.Authenticated, s.pgLLMPoolStatus)
+	// LLM routing for offline jobs and privacy (llm_routing.go).
+	s.handle(mux, "GET /api/llm/routing", perm.Authenticated, s.getLLMRouting)
+	s.handle(mux, "PUT /api/llm/routing", perm.Authenticated, s.saveLLMRouting)
+	s.handle(mux, "POST /api/llm/routing/preview", perm.Authenticated, s.previewLLMRoute)
+	s.handle(mux, "GET /api/llm/routing/decisions", perm.Authenticated, s.listLLMRouteDecisions)
+	s.handle(mux, "GET /api/llm/routing/usage", perm.Authenticated, s.llmRouteUsage)
+	s.handle(mux, "PUT /api/llm/profiles/{id}/locality", perm.Authenticated, s.setLLMProfileLocality)
+	s.handle(mux, "POST /api/llm/jobs", perm.Authenticated, s.runLLMJob)
 	s.handle(mux, "POST /api/llm/pool/reset", perm.Authenticated, s.pgLLMPoolReset)
 	s.handle(mux, "POST /api/llm/models", perm.Authenticated, s.pgListModels)
 
@@ -2101,6 +2128,15 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// LLM privacy: a local_only task's chain holds only declared-local profiles.
+	if s.taskPolicyOrUnrestricted(t.ID) == llmroute.LocalOnly {
+		for _, id := range req.LLMProfileIDs {
+			if s.profileLocality(id) != llmroute.Local {
+				writeErr(w, 409, fmt.Sprintf("the task's LLM privacy policy is local_only: profile #%d is not declared local", id))
+				return
+			}
+		}
 	}
 	active := int64(0)
 	if req.ActiveLLMProfileID != nil {
@@ -4707,7 +4743,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	agentMessage, ok := s.prepareChatMentionMessage(w, req.Message)
+	agentMessage, ok := s.prepareChatMentionMessage(w, req.Message, s.taskIDLocalOnly(t.ID))
 	if !ok {
 		return
 	}

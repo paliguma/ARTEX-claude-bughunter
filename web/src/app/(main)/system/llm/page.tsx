@@ -41,6 +41,7 @@ import { cn } from "@/lib/utils";
 
 import { CachePolicyPreview } from "./_components/cache-policy-preview";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
+import { RoutingPanel } from "./_components/routing";
 import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
 import {
   createProfileSheetState,
@@ -1240,7 +1241,7 @@ function ProfileSheet({
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function LLMPage() {
-  const [tab, setTab] = useQueryState("tab", "profiles", ["profiles", "retry"]);
+  const [tab, setTab] = useQueryState("tab", "profiles", ["profiles", "retry", "routing"]);
   const [state, dispatch] = React.useReducer(llmPageReducer, initialLLMPageState);
   const { profiles, pool } = state.data;
   const { poolOpen } = state;
@@ -1334,6 +1335,7 @@ export default function LLMPage() {
         <TabsList>
           <TabsTrigger value="profiles">{t("Model profiles")}</TabsTrigger>
           <TabsTrigger value="retry">{t("Retry & backoff")}</TabsTrigger>
+          <TabsTrigger value="routing">{t("Model routing")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="profiles" className="mt-4">
@@ -1440,6 +1442,10 @@ export default function LLMPage() {
 
         <TabsContent value="retry" className="mt-4">
           <RetryPolicyPanel />
+        </TabsContent>
+
+        <TabsContent value="routing" className="mt-4">
+          <RoutingPanel />
         </TabsContent>
       </Tabs>
 

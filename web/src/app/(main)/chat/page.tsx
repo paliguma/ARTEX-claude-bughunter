@@ -23,6 +23,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { LLMPrivacyControl } from "@/components/llm-privacy-control";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { ScrollToBottomButton, useStickyBottomScroll } from "@/components/scroll-to-bottom-button";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
@@ -841,7 +842,12 @@ function ChatView({
         selected={currentProfileId}
         onChange={changeProfile}
         disabled={running || sending}
-        rightSlot={<TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />}
+        rightSlot={
+          <>
+            <LLMPrivacyControl scope="conversation" id={conv.id} compact disabled={running || sending} />
+            <TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />
+          </>
+        }
       />
     </SideQuestionWorkspace>
   );

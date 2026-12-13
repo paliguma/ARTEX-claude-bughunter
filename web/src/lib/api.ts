@@ -63,6 +63,8 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  LLMJobRoute,
+  LLMLocality,
   LLMModelInfo,
   LLMPoolStatus,
   LLMProfile,
@@ -70,6 +72,12 @@ import type {
   LLMRecordItem,
   LLMRetryOverride,
   LLMRetryPolicy,
+  LLMRouteDecision,
+  LLMRouteUsageRow,
+  LLMRouting,
+  LLMRoutingSettings,
+  LLMScopePrivacy,
+  LLMScopePrivacyState,
   LLMTask,
   MCPServer,
   MCPTool,
@@ -1328,6 +1336,20 @@ export const api = {
   llmPool: () => get<LLMPoolStatus>("/llm/pool"),
   // Clear the breaker so the next call retries this profile immediately; no id = clear all.
   resetLLMPool: (id?: string) => post<LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0 }),
+  // LLM routing for offline jobs, profile locality and privacy policies (server/llm_routing.go).
+  llmRouting: () => get<LLMRouting>("/llm/routing"),
+  saveLLMRouting: (body: { settings?: LLMRoutingSettings; jobs?: LLMJobRoute[] }) =>
+    put<LLMRouting>("/llm/routing", body),
+  setLLMProfileLocality: (id: number, locality: LLMLocality) =>
+    put<{ id: number; locality: LLMLocality }>(`/llm/profiles/${id}/locality`, { locality }),
+  taskLLMPrivacy: (id: string) => get<LLMScopePrivacyState>(`/tasks/${id}/llm/privacy`),
+  setTaskLLMPrivacy: (id: string, policy: LLMScopePrivacy) =>
+    put<LLMScopePrivacyState>(`/tasks/${id}/llm/privacy`, { policy }),
+  conversationLLMPrivacy: (id: number) => get<LLMScopePrivacyState>(`/conversations/${id}/llm/privacy`),
+  setConversationLLMPrivacy: (id: number, policy: LLMScopePrivacy) =>
+    put<LLMScopePrivacyState>(`/conversations/${id}/llm/privacy`, { policy }),
+  llmRouteDecisions: (limit = 20) => get<LLMRouteDecision[]>(`/llm/routing/decisions?limit=${limit}`),
+  llmRouteUsage: (days = 7) => get<{ days: number; rows: LLMRouteUsageRow[] }>(`/llm/routing/usage?days=${days}`),
   // Global retry policy (count + interval for each of the five layers). All zeros = built-in defaults everywhere.
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),

@@ -227,6 +227,9 @@ func (s *Server) bridgeText(ctx context.Context, req chatbridge.Request) string 
 		return reply
 	}
 	agentMessage, err := composeChatMentionMessage(s.m.pg, req.Args)
+	if err == nil {
+		err = s.checkMentionPrivacy(req.Args, s.taskIDLocalOnly(t.ID))
+	}
 	if err != nil {
 		return "Could not send the message: " + err.Error()
 	}

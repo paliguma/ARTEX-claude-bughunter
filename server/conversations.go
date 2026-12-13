@@ -17,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmroute"
 	"github.com/Autumn-27/artex/sidequestion"
 )
 
@@ -139,6 +140,10 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 	if req.LLMProfileID != nil {
 		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
 			writeErr(w, 400, "The specified LLM profile does not exist or is not usable (no API key for the key-requiring formats)")
+			return
+		}
+		if s.conversationLocalOnly(c) && s.profileLocality(*req.LLMProfileID) != llmroute.Local {
+			writeErr(w, 409, "This conversation's LLM privacy policy is local_only: choose a profile declared local")
 			return
 		}
 	}
@@ -430,7 +435,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, "Message cannot be empty")
 		return
 	}
-	agentMessage, ok := s.prepareChatMentionMessage(w, msg)
+	agentMessage, ok := s.prepareChatMentionMessage(w, msg, s.conversationLocalOnly(c))
 	if !ok {
 		return
 	}
@@ -439,7 +444,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conversation that picked a valid LLM is not rejected just because no global
 	// config is active.
 	if s.resolveChatAgent(c) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
+		writeErr(w, 503, s.chatUnavailableReasonFor(c))
 		return
 	}
 
@@ -586,7 +591,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
 	if ca == nil {
-		finishReason = s.chatUnavailableReason()
+		finishReason = s.chatUnavailableReasonFor(c)
 		return
 	}
 	pg := s.m.pg
@@ -894,6 +899,12 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	c, err := pg.CreateConversationGated(item.agentKey, firstLine(item.title, 60), nil, item.targetGate)
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
+		return
+	}
+	// A conversation fed by a local_only task is local_only too; if that
+	// cannot be recorded the run does not start (fail closed).
+	if err := s.inheritConversationPrivacy(c.ID, item.sourceTaskIDs); err != nil {
+		log.Printf("[trigger] %s: %v; run not started", item.agentKey, err)
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires

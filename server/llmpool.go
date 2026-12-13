@@ -268,6 +268,14 @@ func (s *Server) poolMember(p *db.LLMProfile, rank int) *llmpool.Member {
 // Returns nil when failover is off or the chain has fewer than two usable members
 // — callers then use the bare provider, which is byte-for-byte the old behavior.
 func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Config) *llmpool.Pool {
+	return s.poolChainFiltered(headID, headProv, headCfg, nil)
+}
+
+// poolChainFiltered is poolChain keeping only the non-head members keep
+// accepts (nil keeps all). The LLM privacy policy local_only uses it to drop
+// members not declared local (llm_routing.go), so a failover can never carry
+// a task's data to a remote or unclassified profile.
+func (s *Server) poolChainFiltered(headID int64, headProv llm.Provider, headCfg agent.Config, keep func(id int64) bool) *llmpool.Pool {
 	if s.m == nil || s.m.pg == nil || !s.m.LLMPoolEnabled() {
 		return nil
 	}
@@ -306,6 +314,9 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 	}}
 	for _, p := range profs {
 		if p.ID == headID {
+			continue
+		}
+		if keep != nil && !keep(p.ID) {
 			continue
 		}
 		// The globally active profile outranks the others when it isn't the head

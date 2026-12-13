@@ -119,7 +119,7 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "Only a paused Worker accepts messages; pause it first")
 		return
 	}
-	agentMessage, ok := s.prepareChatMentionMessage(w, message)
+	agentMessage, ok := s.prepareChatMentionMessage(w, message, s.taskIDLocalOnly(t.ID))
 	if !ok {
 		return
 	}

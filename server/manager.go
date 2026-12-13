@@ -497,6 +497,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
+	// Routing columns of both tables (fork migration 0003). An untagged call
+	// never needs them, so a failure here only disables routing tags.
+	if err := pg.EnsureLLMRoutingColumns(); err != nil {
+		log.Printf("[llm-routing] ensure routing columns: %v", err)
+	}
 	// Before any task runs: settle the file staging of a deletion that did not
 	// finish. What cannot be settled stays staged and is reported.
 	if err := recoverTaskFileStages(dir, func(id int64) (bool, error) {

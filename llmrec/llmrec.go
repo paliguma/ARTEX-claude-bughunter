@@ -66,6 +66,28 @@ func workerFrom(ctx context.Context) string {
 	return strings.TrimSpace(worker)
 }
 
+type routeContextKey struct{}
+
+// WithRoute tags every call made under ctx with the LLM routing that chose its
+// profile (offline job kind, source, declared locality, decision id). The tag
+// is written to the llm_usage row and, when recording is on, to the
+// llm_records row. A zero tag leaves both rows exactly as before routing.
+func WithRoute(ctx context.Context, tag db.LLMRouteTag) context.Context {
+	if tag.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, routeContextKey{}, tag)
+}
+
+// RouteFrom returns the routing tag attached by WithRoute (zero when none).
+func RouteFrom(ctx context.Context) db.LLMRouteTag {
+	if ctx == nil {
+		return db.LLMRouteTag{}
+	}
+	tag, _ := ctx.Value(routeContextKey{}).(db.LLMRouteTag)
+	return tag
+}
+
 type usageSinkContextKey struct{}
 
 // WithUsageSink attaches a callback that receives the usage of every metered
@@ -217,7 +239,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
+				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err, RouteFrom(ctx))
 			}
 		}
 		defer func() { finish(ctx.Err()) }()
@@ -319,7 +341,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		r.recordContext(taskID, worker, ctxMetrics, usage, status)
 	}
 	if recordBodies {
-		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
+		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err, RouteFrom(ctx))
 	}
 	return msg, stopReason, usage, err
 }
@@ -361,6 +383,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 		CacheRead:     usage.CacheReadTokens,
 		CacheWrite:    usage.CacheWriteTokens,
 		Status:        status,
+		Route:         RouteFrom(ctx),
 	})
 	if err != nil {
 		slog.Error("[llmusage] insert failed", "err", err)
@@ -370,7 +393,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 // record persists one LLM call to PostgreSQL before the provider stream returns.
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error, route db.LLMRouteTag) {
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""
@@ -421,6 +444,7 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		// a call that failed before any HTTP request went out).
 		RawRequest:  capt.RawRequest(),
 		RawResponse: capt.RawResponse(),
+		Route:       route,
 	}
 
 	if err := r.pg.InsertLLMRecord(rec); err != nil {

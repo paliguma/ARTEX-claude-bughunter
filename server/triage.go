@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -22,7 +23,11 @@ import (
 // Fail-open by design: an unreadable setting, a missing profile or a profile with
 // no base_url/model returns nil, and report_finding behaves exactly as before.
 func (s *Server) triageClient() agent.TriageClient {
-	id := s.triageProfileID()
+	return s.triageClientByID(s.triageProfileID())
+}
+
+// triageClientByID is triageClient for a given triage profile id.
+func (s *Server) triageClientByID(id int64) agent.TriageClient {
 	if id <= 0 {
 		return nil
 	}
@@ -39,6 +44,39 @@ func (s *Server) triageClient() agent.TriageClient {
 	}
 	slog.Info("[triage] initialized triage client", "profile_id", id)
 	return &agent.SystemOneClient{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: p.Model, HTTP: client}
+}
+
+// triageClientForTask is triageClient under the task's LLM privacy policy.
+// The task's agent bundle outlives policy and locality changes, so the policy
+// is checked on every call, against the profile the client was built for: a
+// local_only task gets no triage answer unless that profile is declared local.
+// Triage is advisory and fails open (agent/triage.go), so a refused call
+// leaves report_finding exactly as with triage off. Unconfigured triage stays
+// nil, as before.
+func (s *Server) triageClientForTask(t *Task) agent.TriageClient {
+	id := s.triageProfileID()
+	inner := s.triageClientByID(id)
+	if inner == nil {
+		return nil
+	}
+	return &privacyTriageClient{s: s, taskID: t.ID, profileID: id, inner: inner}
+}
+
+// errTriagePrivacy is the refusal of a triage call by the privacy policy.
+var errTriagePrivacy = errors.New("triage skipped: the task's LLM privacy policy is local_only and the triage profile is not declared local")
+
+type privacyTriageClient struct {
+	s         *Server
+	taskID    string
+	profileID int64
+	inner     agent.TriageClient
+}
+
+func (c *privacyTriageClient) Duplicate(ctx context.Context, cand agent.TriageCandidate, existing []agent.TriageCandidate) (agent.DuplicateAnswer, error) {
+	if !c.s.llmDataAllowed(c.s.taskPolicyOrUnrestricted(c.taskID), c.profileID) {
+		return agent.DuplicateAnswer{}, errTriagePrivacy
+	}
+	return c.inner.Duplicate(ctx, cand, existing)
 }
 
 // triageHTTPClient builds the HTTP client for the decision endpoint under the same

@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmroute"
 )
 
 type taskLLMResolution struct {
@@ -53,7 +54,21 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 	if err != nil {
 		return taskLLMResolution{}, fmt.Errorf("load agent %q: %w", agentKey, err)
 	}
-	if a != nil && a.LLMProfileID != nil {
+	taskNum, err := parseTaskID(t.ID)
+	if err != nil {
+		return taskLLMResolution{}, err
+	}
+	policy, err := s.taskLLMPrivacy(taskNum)
+	if err != nil {
+		return taskLLMResolution{}, err
+	}
+	// blocked mirrors currentFor under the local_only privacy policy.
+	blocked := func(res taskLLMResolution) taskLLMResolution {
+		res.Available = false
+		res.Reason = "blocked by the task's local_only LLM privacy policy: the profile is not declared local"
+		return res
+	}
+	if a != nil && a.LLMProfileID != nil && s.llmDataAllowed(policy, *a.LLMProfileID) {
 		p, err := s.m.pg.ProfileByID(*a.LLMProfileID)
 		if err != nil {
 			return taskLLMResolution{}, fmt.Errorf("load agent LLM profile: %w", err)
@@ -74,7 +89,11 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		if err != nil {
 			return taskLLMResolution{}, fmt.Errorf("load task LLM profile: %w", err)
 		}
-		return s.resolutionFromProfile(p, "task_chain"), nil
+		res := s.resolutionFromProfile(p, "task_chain")
+		if !s.llmDataAllowed(policy, *state.ActiveID) {
+			return blocked(res), nil
+		}
+		return res, nil
 	}
 	p, err := s.m.pg.ActiveProfile()
 	if err != nil {
@@ -83,6 +102,9 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 	if p != nil {
 		resolved := s.resolutionFromProfile(p, "global_profile")
 		if resolved.Available {
+			if !s.llmDataAllowed(policy, p.ID) {
+				return blocked(resolved), nil
+			}
 			return resolved, nil
 		}
 	}
@@ -93,10 +115,14 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		if name == "" {
 			name = "global configuration"
 		}
-		return taskLLMResolution{
+		res := taskLLMResolution{
 			Name: name, Format: cfg.Provider(), Model: cfg.Model,
 			Source: "environment", Available: true,
-		}, nil
+		}
+		if policy == llmroute.LocalOnly { // an environment-only configuration has no declared locality
+			return blocked(res), nil
+		}
+		return res, nil
 	}
 	return taskLLMResolution{Source: "global", Reason: "no available LLM profile"}, nil
 }
@@ -112,6 +138,7 @@ func (s *Server) taskLLMResolutionHandler(w http.ResponseWriter, r *http.Request
 		"mainagent": "mainagent",
 		"planner":   "planner",
 		"worker":    "worker",
+		"goals":     "goals",
 	} {
 		resolved, err := s.resolveTaskRoleLLM(t, agentKey)
 		if err != nil {

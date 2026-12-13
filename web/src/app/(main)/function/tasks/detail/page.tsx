@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { LLMPrivacyControl } from "@/components/llm-privacy-control";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -243,6 +244,8 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           disabled={saving}
           portalContainer={popoverContentRef}
         />
+
+        <LLMPrivacyControl scope="task" id={task.id} disabled={saving} onChanged={onUpdated} />
 
         <div className="flex justify-end gap-2">
           <Button

@@ -1296,6 +1296,103 @@ export interface LLMPoolStatus {
   chain: LLMPoolMember[];
 }
 
+// ---- LLM routing for offline jobs and privacy (server/llm_routing.go) ----
+export type LLMLocality = "local" | "remote" | "unknown";
+export type LLMDefaultPrivacy = "unrestricted" | "local_only" | "remote_allowed";
+export type LLMScopePrivacy = "inherit" | "local_only" | "remote_allowed";
+export type LLMJobKind =
+  | "parse"
+  | "normalize"
+  | "dedup"
+  | "summarize"
+  | "evidence_analysis"
+  | "report_review"
+  | "report_qa";
+
+export interface LLMRouteProfile {
+  id: number;
+  name: string;
+  format: string;
+  model: string;
+  locality: LLMLocality;
+  usable: boolean;
+}
+
+export interface LLMSoftQuota {
+  enabled: boolean;
+  threshold: number; // fraction of a usage window, below the 0.9 hard stop
+  action: "local" | "deny";
+}
+
+export interface LLMRoutingSettings {
+  default_policy: LLMDefaultPrivacy;
+  soft_quota: LLMSoftQuota;
+  remote_review_max_concurrency: number;
+}
+
+export interface LLMJobRoute {
+  job_kind: LLMJobKind;
+  profile_id: number | null; // null = the global active profile
+  allow_remote: boolean;
+  review?: boolean; // analysis / report review kind (counts against the remote limit)
+}
+
+export interface LLMRouting {
+  settings: LLMRoutingSettings;
+  jobs: LLMJobRoute[];
+  profiles: LLMRouteProfile[];
+  global_profile_id: number | null;
+  hard_stop: number;
+  remote_busy: number;
+  side_models?: LLMSideModel[];
+}
+
+// A model outside the task chain that sees task data (server/llm_routing.go
+// llmSideModels): the intercept judge is unchanged by local_only (security
+// control); triage is turned off for local_only tasks when not local.
+export interface LLMSideModel {
+  role: "judge" | "triage";
+  enabled: boolean;
+  profile_id: number;
+  locality: LLMLocality;
+  local_only_effect: "unchanged" | "off";
+}
+
+// GET/PUT /api/{tasks,conversations}/{id}/llm/privacy
+export interface LLMScopePrivacyState {
+  policy: LLMScopePrivacy;
+  effective: LLMDefaultPrivacy;
+  default?: LLMDefaultPrivacy;
+}
+
+export interface LLMRouteDecision {
+  id: number;
+  ts: string;
+  job_kind: LLMJobKind;
+  outcome: "allowed" | "fallback" | "denied";
+  source: string;
+  policy: string;
+  reason?: string;
+  detail?: string;
+  task_id?: string;
+  conversation_id?: number;
+  profile_id?: number;
+  profile_name?: string;
+  locality?: string;
+  candidate_id?: number;
+  candidate_name?: string;
+}
+
+export interface LLMRouteUsageRow {
+  job_kind: string;
+  source: string;
+  locality: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  errors: number;
+}
+
 // ---- Agents ----
 export interface Agent {
   id: string;

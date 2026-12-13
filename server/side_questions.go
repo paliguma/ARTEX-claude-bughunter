@@ -396,7 +396,13 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 429, "side-question requests hit the concurrency limit, please retry later")
 		return
 	}
-	agentQuestion, ok := s.prepareChatMentionMessage(w, in.Question)
+	// LLM privacy (llm_privacy_chat.go): the snapshot's model may predate a
+	// local_only policy; a mention may carry another local_only task's data.
+	if err := s.sideQuestionPrivacy(p, snap.Model.ProfileID); err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	agentQuestion, ok := s.prepareChatMentionMessage(w, in.Question, s.sideParentLocalOnly(p))
 	if !ok {
 		return
 	}

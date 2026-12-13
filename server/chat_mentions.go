@@ -79,14 +79,23 @@ func (s *Server) searchChatMentions(w http.ResponseWriter, r *http.Request) {
 
 // prepareChatMentionMessage fails before accepting/persisting a turn when a
 // selected record was deleted or its type does not match. Existing plain chat
-// continues to work without a database.
-func (s *Server) prepareChatMentionMessage(w http.ResponseWriter, message string) (string, bool) {
+// continues to work without a database. destLocalOnly is the LLM privacy
+// policy of the scope receiving the turn: a record holding data of a
+// local_only task is refused (409) unless that scope is local_only too.
+func (s *Server) prepareChatMentionMessage(w http.ResponseWriter, message string, destLocalOnly bool) (string, bool) {
 	msg, err := composeChatMentionMessage(s.m.pg, message)
+	if err == nil {
+		err = s.checkMentionPrivacy(message, destLocalOnly)
+	}
 	if err != nil {
 		status := http.StatusInternalServerError
 		var inputErr *chatMentionInputError
-		if errors.As(err, &inputErr) {
+		var privacyErr *mentionPrivacyError
+		switch {
+		case errors.As(err, &inputErr):
 			status = http.StatusBadRequest
+		case errors.As(err, &privacyErr):
+			status = http.StatusConflict
 		}
 		writeErr(w, status, err.Error())
 		return "", false
