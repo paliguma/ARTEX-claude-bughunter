@@ -123,6 +123,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.defaultConversationPrivacy(c)
 	writeJSON(w, 200, c)
 }
 

@@ -50,6 +50,19 @@ const JOB_LABELS: Record<LLMJobKind, { title: string; desc: string }> = {
     title: t("Report quality assurance"),
     desc: t("Checklist of gaps, unsupported claims and inconsistencies."),
   },
+  doc_extract: {
+    title: t("Documentation extraction"),
+    desc: t("Components, data flows, trust boundaries and controls per document."),
+  },
+  doc_classify: { title: t("Documentation classification"), desc: t("Document type and security relevance from its outline.") },
+  diagram_vision: {
+    title: t("Diagram vision analysis"),
+    desc: t("A rendered diagram read by a multimodal model (optional)."),
+  },
+  architecture_review: {
+    title: t("Cross-document architecture review"),
+    desc: t("STRIDE threats, OWASP ASVS gaps and inconsistencies across documents."),
+  },
 };
 
 const LOCALITY_LABELS: Record<LLMLocality, string> = {

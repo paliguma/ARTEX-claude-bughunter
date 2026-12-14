@@ -118,11 +118,18 @@ const (
 	JobEvidenceAnalysis JobKind = "evidence_analysis"
 	JobReportReview     JobKind = "report_review"
 	JobReportQA         JobKind = "report_qa"
+	// Documentation review (security architecture review of a documentation
+	// set uploaded to a conversation).
+	JobDocExtract         JobKind = "doc_extract"         // per-document extraction of components, flows, controls
+	JobDocClassify        JobKind = "doc_classify"        // document type and security relevance
+	JobDiagramVision      JobKind = "diagram_vision"      // visual reading of a rendered diagram
+	JobArchitectureReview JobKind = "architecture_review" // cross-document STRIDE / ASVS review
 )
 
 // Jobs lists every kind in display order.
 func Jobs() []JobKind {
-	return []JobKind{JobParse, JobNormalize, JobDedup, JobSummarize, JobEvidenceAnalysis, JobReportReview, JobReportQA}
+	return []JobKind{JobParse, JobNormalize, JobDedup, JobSummarize, JobEvidenceAnalysis, JobReportReview, JobReportQA,
+		JobDocExtract, JobDocClassify, JobDiagramVision, JobArchitectureReview}
 }
 
 // ParseJob accepts one of Jobs.
@@ -141,7 +148,8 @@ func ParseJob(s string) (JobKind, error) {
 // counts. Routine kinds (parse, normalize, dedup, summarize) can still be
 // routed remotely, but only with the same two explicit permissions.
 func (k JobKind) Review() bool {
-	return k == JobEvidenceAnalysis || k == JobReportReview || k == JobReportQA
+	return k == JobEvidenceAnalysis || k == JobReportReview || k == JobReportQA ||
+		k == JobDiagramVision || k == JobArchitectureReview
 }
 
 // FormatClaudeOAuth is the subscription format (agent.FormatClaudeOAuth),

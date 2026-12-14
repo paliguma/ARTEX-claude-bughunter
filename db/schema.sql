@@ -1699,7 +1699,7 @@ CREATE TABLE IF NOT EXISTS conversation_llm_privacy (
 -- One route per offline job kind: profile_id NULL = the global active profile.
 CREATE TABLE IF NOT EXISTS llm_job_routes (
     job_kind     TEXT PRIMARY KEY
-                 CONSTRAINT llm_job_routes_kind CHECK (job_kind IN ('parse','normalize','dedup','summarize','evidence_analysis','report_review','report_qa')),
+                 CONSTRAINT llm_job_routes_kind CHECK (job_kind IN ('parse','normalize','dedup','summarize','evidence_analysis','report_review','report_qa','doc_extract','doc_classify','diagram_vision','architecture_review')),
     profile_id   BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     allow_remote BOOLEAN NOT NULL DEFAULT false,
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()

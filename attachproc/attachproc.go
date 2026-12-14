@@ -35,6 +35,9 @@ const (
 	TXT   Format = "txt"
 	XML   Format = "xml"
 	LOG   Format = "log"
+	// Markdown and SVG documentation (markdown.go, svg.go).
+	Markdown Format = "markdown"
+	SVG      Format = "svg"
 )
 
 // Limits. They bound memory and the size of the profile shown to a model.
@@ -71,14 +74,18 @@ func FormatForName(name string) (Format, error) {
 		return JSONL, nil
 	case ".csv", ".tsv":
 		return CSV, nil
-	case ".txt", ".text", ".md":
+	case ".txt", ".text":
 		return TXT, nil
+	case ".md", ".markdown":
+		return Markdown, nil
+	case ".svg":
+		return SVG, nil
 	case ".xml":
 		return XML, nil
 	case ".log":
 		return LOG, nil
 	}
-	return "", fmt.Errorf("%w: %q (supported: .json .jsonl .ndjson .csv .tsv .txt .md .xml .log)", ErrUnsupported, filepath.Ext(name))
+	return "", fmt.Errorf("%w: %q (supported: .json .jsonl .ndjson .csv .tsv .txt .md .markdown .svg .xml .log)", ErrUnsupported, filepath.Ext(name))
 }
 
 // Chunk is a record-aligned byte range of the file.
@@ -168,6 +175,10 @@ func analyzeWith(r io.Reader, name string, size int64, chunkBytes int, collect f
 		err = a.csv()
 	case XML:
 		err = a.xml()
+	case Markdown:
+		err = a.markdown()
+	case SVG:
+		err = a.svg()
 	default:
 		err = a.text(f == LOG)
 	}

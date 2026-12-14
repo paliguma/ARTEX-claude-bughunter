@@ -102,7 +102,7 @@ func isOrchestrationChatAgent(agentKey string) bool {
 func chatSystem(agentKey, dataDir, workDir string) string {
 	body := renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()})
 	body += untrustedContentTail(body)
-	if isOrchestrationChatAgent(agentKey) {
+	if isOrchestrationChatAgent(agentKey) || IsOfflineChatAgent(agentKey) {
 		return body
 	}
 	return body + chatWorkDirSpec(workDir) + noiseProfileBlock()
@@ -112,7 +112,7 @@ func chatSystem(agentKey, dataDir, workDir string) string {
 // AugmentTools runs. Orchestration agents (auto) get no SDK DefaultTools so they
 // dispatch via platform/task tools instead of executing commands themselves.
 func chatBaseTools(agentKey, workDir string) []actool.CoreTool {
-	if isOrchestrationChatAgent(agentKey) {
+	if isOrchestrationChatAgent(agentKey) || IsOfflineChatAgent(agentKey) {
 		return nil
 	}
 	return defaultTools(workDir) // file tools confined to sessionWorkDir (filetools.go)
@@ -122,6 +122,11 @@ func chatBaseTools(agentKey, workDir string) []actool.CoreTool {
 func assembleChatTools(ctx context.Context, agentKey, workDir, proxyAddr, proxyCACert string) ([]actool.CoreTool, DeferredInfo, func()) {
 	base := chatBaseTools(agentKey, workDir)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
+	if IsOfflineChatAgent(agentKey) {
+		// Offline agents: the code allowlist is final. No WebFetch, and no
+		// deferred / skill-unlocked tools (MCP, skills) can be revealed later.
+		return restrictOfflineTools(agentKey, tools), DeferredInfo{}, cleanup
+	}
 	if !isOrchestrationChatAgent(agentKey) {
 		tools = withWebFetch(ctx, tools, proxyAddr, proxyCACert) // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
 	}
@@ -173,8 +178,8 @@ func sessionDirInside(workDir, sessionWorkDir string) bool {
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
 	// gate the global web-search opts by this agent's own flag.
 	ws := c.webSearch
-	if !webSearch {
-		ws.Enabled = false
+	if !webSearch || IsOfflineChatAgent(agentKey) {
+		ws.Enabled = false // offline agents never search the web, whatever the agent row says
 	}
 
 	if !validChatSessionID(sessionID) {
@@ -213,7 +218,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	defer cleanup()
 
 	var bashEnv []string
-	if !isOrchestrationChatAgent(agentKey) {
+	if !isOrchestrationChatAgent(agentKey) && !IsOfflineChatAgent(agentKey) {
 		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
 	}
 

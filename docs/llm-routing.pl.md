@@ -289,7 +289,7 @@ Agent Auto nie ma narzędzi plikowych ani powłoki, więc sama ścieżka załąc
 
 Dla przykładowego pliku z produkcji (15 840 rekordów, 197 unikalnych, wcześniej 211 fragmentów i 13 wywołań) plan to jedno wywołanie, które obejmuje wszystkie unikalne rekordy z licznikami.
 
-**Formaty:** `.json`, `.jsonl`/`.ndjson`, `.csv`/`.tsv` (separator wykrywany), `.txt`/`.md`, `.xml`, `.log`. Inne rozszerzenia, pliki binarne (bajty NUL) i UTF-16 są odrzucane.
+**Formaty:** `.json`, `.jsonl`/`.ndjson`, `.csv`/`.tsv` (separator wykrywany), `.txt`, `.md`/`.markdown` (sekcje według nagłówków), `.svg` (etykiety i relacje, bez wykonywania), `.xml`, `.log`. Zestawy dokumentacji (wiele plików, ZIP) i przegląd architektury bezpieczeństwa: `docs/security-architecture-review.pl.md`. Inne rozszerzenia, pliki binarne (bajty NUL) i UTF-16 są odrzucane.
 
 **Tryby `analyze` i zadania routera** (trasy w zakładce Model Routing decydują o modelu każdego etapu):
 

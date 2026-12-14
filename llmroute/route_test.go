@@ -50,8 +50,15 @@ func TestParse(t *testing.T) {
 	if _, err := ParseJob("exploit"); err == nil {
 		t.Fatal("unknown job accepted")
 	}
-	if len(Jobs()) != 7 {
-		t.Fatalf("jobs = %d, want 7", len(Jobs()))
+	if len(Jobs()) != 11 {
+		t.Fatalf("jobs = %d, want 11", len(Jobs()))
+	}
+	// Documentation review kinds: the remote-capable analyses count toward the
+	// remote review concurrency limit; extraction and classification do not.
+	for k, review := range map[JobKind]bool{JobDocExtract: false, JobDocClassify: false, JobDiagramVision: true, JobArchitectureReview: true} {
+		if _, err := ParseJob(string(k)); err != nil || k.Review() != review {
+			t.Fatalf("%s: parse %v review %v", k, err, k.Review())
+		}
 	}
 }
 

@@ -1308,7 +1308,11 @@ export type LLMJobKind =
   | "summarize"
   | "evidence_analysis"
   | "report_review"
-  | "report_qa";
+  | "report_qa"
+  | "doc_extract"
+  | "doc_classify"
+  | "diagram_vision"
+  | "architecture_review";
 
 export interface LLMRouteProfile {
   id: number;

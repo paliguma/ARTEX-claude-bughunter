@@ -28,6 +28,8 @@ type mockRouteProvider struct {
 	name string
 	mu   sync.Mutex
 	reqs []llm.CompletionRequest
+	// reply, when set, produces the answer from the request.
+	reply func(llm.CompletionRequest) string
 }
 
 func (p *mockRouteProvider) calls() int {
@@ -45,8 +47,13 @@ func (p *mockRouteProvider) last() llm.CompletionRequest {
 func (p *mockRouteProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.mu.Lock()
 	p.reqs = append(p.reqs, req)
+	reply := p.reply
 	p.mu.Unlock()
-	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("answer from " + p.name)}},
+	text := "answer from " + p.name
+	if reply != nil {
+		text = reply(req)
+	}
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(text)}},
 		"end_turn", llm.Usage{InputTokens: 12, OutputTokens: 4}, nil
 }
 
