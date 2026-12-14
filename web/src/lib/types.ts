@@ -663,6 +663,7 @@ export type ActivityKind =
   | "native_http_response_id" // archived native HTTP observation
   | "llm_switch" // automatic/manual task-level LLM switch
   | "llm_failover" // task-level provider switch / chain exhaustion audit event
+  | "llm_job" // chat attachment analysis progress: stage and the model that ran it
   | "intercept_request"; // user-approval request from the intercept layer
 
 // ChatAttachment is an uploaded file: path is relative to the session/task working directory (the agent's CWD).

@@ -27,6 +27,7 @@ func (s *Server) platformTools() []actool.CoreTool {
 		s.toolCreateMCP(),
 		s.toolUpdateMCP(),
 		s.toolDeleteAssetsByHost(),
+		s.toolAnalyzeAttachment(), // read-only analysis of this conversation's uploads (chat_attachments.go)
 	}
 }
 

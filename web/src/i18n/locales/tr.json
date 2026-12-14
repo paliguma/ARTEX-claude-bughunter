@@ -2958,5 +2958,6 @@
   "LLM privacy policy": "LLM gizlilik politikası",
   "Only profiles declared local receive this task's data.": "Bu görevin verilerini yalnızca yerel olarak bildirilen profiller alır.",
   "Only profiles declared local receive this conversation's data.": "Bu konuşmanın verilerini yalnızca yerel olarak bildirilen profiller alır.",
-  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "Profiller, ajan bağlamalarını ve model zincirini eskisi gibi izler; çevrimdışı işler için yine de uzak kullanımı etkin bir rota gerekir."
+  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "Profiller, ajan bağlamalarını ve model zincirini eskisi gibi izler; çevrimdışı işler için yine de uzak kullanımı etkin bir rota gerekir.",
+  "Data processing": "Veri işleme"
 }

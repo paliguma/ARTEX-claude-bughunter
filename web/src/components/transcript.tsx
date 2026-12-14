@@ -6,6 +6,7 @@ import {
   CheckIcon,
   ChevronDown,
   ChevronRight,
+  CpuIcon,
   CrosshairIcon,
   Flag,
   MessageSquare,
@@ -86,7 +87,8 @@ type Group =
   | { type: "round"; key: number; label: string }
   | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
   | { type: "msg"; key: number; worker: string; steps: Activity[] }
-  | { type: "intercept"; key: number; step: Activity };
+  | { type: "intercept"; key: number; step: Activity }
+  | { type: "job"; key: number; step: Activity };
 
 function groupSteps(steps: Activity[], chat: boolean): Group[] {
   const out: Group[] = [];
@@ -100,6 +102,10 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
     }
     if (s.kind === "intercept_request") {
       out.push({ type: "intercept", key: s.seq, step: s });
+      continue;
+    }
+    if (s.kind === "llm_job") {
+      out.push({ type: "job", key: s.seq, step: s }); // attachment analysis progress
       continue;
     }
     if (s.kind === "user" || s.kind === "intent") {
@@ -683,6 +689,24 @@ function UserRow({
 // AnswerBlock renders the agent's FINAL answer (kind="result") in full — never
 // collapsed. The summary is a truncated first line, so the full text is pulled
 // from the detail and shown inline.
+// JobRow is one progress step of a routed data-processing job (chat attachment
+// analysis): what was processed and which model ran it.
+function JobRow({ step }: { step: Activity }) {
+  return (
+    <div
+      className={
+        "my-0.5 flex min-w-0 items-start gap-2 rounded-md border border-dashed px-2 py-1 text-xs " +
+        (step.is_error ? "border-red-300 text-red-600 dark:border-red-900 dark:text-red-400" : "text-muted-foreground")
+      }
+    >
+      <CpuIcon className="mt-0.5 size-3.5 shrink-0" />
+      <span className="shrink-0 font-medium">{t("Data processing")}</span>
+      <span className="min-w-0 flex-1 break-words">{step.summary}</span>
+      <ActivityTime ts={step.ts} />
+    </div>
+  );
+}
+
 function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
   const [ref, inView] = useInView();
   const [full, setFull] = React.useState<string | null>(null);
@@ -766,6 +790,8 @@ function ExecView({
           />
         ) : g.type === "intercept" ? (
           <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
+        ) : g.type === "job" ? (
+          <JobRow key={"j" + g.key} step={g.step} />
         ) : (
           <MessageBlock key={"m" + g.key} group={g} getDetail={getDetail} showWorker={showWorker} />
         ),

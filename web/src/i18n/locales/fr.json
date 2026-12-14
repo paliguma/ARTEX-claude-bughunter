@@ -2958,5 +2958,6 @@
   "LLM privacy policy": "Politique de confidentialité LLM",
   "Only profiles declared local receive this task's data.": "Seuls les profils déclarés locaux reçoivent les données de cette tâche.",
   "Only profiles declared local receive this conversation's data.": "Seuls les profils déclarés locaux reçoivent les données de cette conversation.",
-  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "Les profils suivent les liaisons d'agents et la chaîne de modèles comme avant ; les tâches hors ligne exigent toujours une route avec le distant activé."
+  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "Les profils suivent les liaisons d'agents et la chaîne de modèles comme avant ; les tâches hors ligne exigent toujours une route avec le distant activé.",
+  "Data processing": "Traitement des données"
 }

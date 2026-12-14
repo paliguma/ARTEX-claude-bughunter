@@ -255,3 +255,47 @@ docker compose -p artex-routing-test logs -f artex | grep -m1 -E 'listening|read
    - sekcja „Models outside the task chain” pokazuje lokalność sędziego.
 7. Opcjonalny test upgrade'u na kopii danych: `scripts/backup.sh` w katalogu produkcyjnym (tylko zrzut, odczyt), a potem odtworzenie zrzutu do bazy **testowej**: `gunzip -c backups/artex-db-<ts>.sql.gz | docker compose -p artex-routing-test exec -T postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'`. Uwaga: zrzut zawiera tokeny profili (np. OAuth Claude), więc instancja testowa będzie ich używać.
 8. Sprzątanie: `docker compose -p artex-routing-test down -v && cd .. && git worktree remove ARTEX-routing-test && docker image rm artex-routing-test:local artex-routing-test-runner:local artex-routing-test-worker:local artex-routing-test-egress:local`.
+
+## 12. Analiza załączników w czacie (`analyze_attachment`)
+
+Agent Auto nie ma narzędzi plikowych ani powłoki, więc sama ścieżka załącznika (`/app/data/sessions/conv-7/uploads/5MB.json`) nic mu nie dawała. Narzędzie `analyze_attachment` (`server/chat_attachments.go`, parser `attachproc/`) daje mu dokładnie jedną zdolność: czytanie plików wgranych do **bieżącej** rozmowy. Wystarczy załączyć plik i napisać „Przeanalizuj ten plik”.
+
+**Akcje:**
+
+| Akcja | Co robi | Model |
+|---|---|---|
+| `list` | pliki wgrane do tej rozmowy | nie |
+| `profile` | fakty policzone kodem dla **całego** pliku: format, rozmiar, SHA-256, rekordy, błędy parsowania, struktura (ścieżki JSON z typami, min/max i przykładem; kolumny CSV z typem, liczbą różnych wartości i najczęstszymi wartościami; elementy XML; poziomy logów, zakres czasu, szablony linii), duplikaty po normalizacji, plan podziału na fragmenty | nie |
+| `read_chunk` | surowy tekst jednego fragmentu (wyrównany do rekordów, maks. 32 KiB) | nie |
+| `analyze` | fragmenty rozłożone równomiernie w pliku (domyślnie 6, maks. 16) idą przez zadanie etapu „map”, potem zadanie końcowe łączy wyniki z profilem; plik ≤ 48 KiB idzie jednym wywołaniem | tak, przez router |
+
+**Formaty:** `.json`, `.jsonl`/`.ndjson`, `.csv`/`.tsv` (separator wykrywany), `.txt`/`.md`, `.xml`, `.log`. Inne rozszerzenia, pliki binarne (bajty NUL) i UTF-16 są odrzucane.
+
+**Tryby `analyze` i zadania routera** (trasy w zakładce Model Routing decydują o modelu każdego etapu):
+
+| Tryb | Etap fragmentów | Etap końcowy |
+|---|---|---|
+| `summarize` (domyślny) | Summarization | Summarization |
+| `parse` / `normalize` / `dedup` | Data parsing / Normalization / Deduplication | Summarization |
+| `evidence_analysis` | Summarization | Offline evidence analysis |
+| `report_review` / `report_qa` | Summarization | Report review / Report QA |
+
+**Prywatność, limity, nagrywanie.** Każde wywołanie przechodzi przez tę samą funkcję co `POST /api/llm/jobs` (`executeLLMJob`). Zakresem jest rozmowa, więc obowiązuje jej polityka (`local_only` nigdy nie wyśle danych do profilu nielokalnego). Obowiązują też miękki próg, twardy stop 90% i blokady subskrypcji Claude oraz limit równoległych zdalnych przeglądów. Każda decyzja trafia do `llm_route_decisions` z `conversation_id`, a każde wywołanie do LLM Recording z etykietą `attachment_<zadanie>` i tagiem trasy. Odmowa nie jest obchodzona: narzędzie zwraca profil programowy i powód odmowy.
+
+**Postęp i model.** W transkrypcji rozmowy pojawiają się wiersze „Data processing” (rodzaj aktywności `llm_job`): profil, każdy fragment i etap końcowy z nazwą i lokalnością modelu oraz czasem. Wynik narzędzia zawiera też listę użytych modeli z numerami decyzji i pokrycie (ile fragmentów i jaki procent bajtów przeczytał model). Agent odpowiada w tej samej rozmowie.
+
+**Bezpieczeństwo:**
+- Rozmowa pochodzi z kontekstu uruchomienia ustawianego przez serwer, nigdy z argumentów narzędzia.
+- Argument `file` musi sprowadzić się do samej nazwy w `<data>/sessions/conv-<id>/uploads/`. Ścieżki z `..`, ścieżki bezwzględne spoza tego katalogu i bajty NUL są odrzucane.
+- Każdy katalog po drodze musi być prawdziwym katalogiem, a plik zwykłym plikiem (bez dowiązań symbolicznych). Plik jest otwierany przez `os.Root` i ponownie sprawdzany `os.SameFile`.
+- Parser tylko czyta bajty. Nic nie jest wykonywane ani ewaluowane. XML nie rozwija własnych encji, nie wczytuje niczego z zewnątrz i nie zmienia kodowania.
+- Pamięć jest ograniczona: jeden rekord naraz (maks. 16 MiB) i tabele statystyk z limitami. Niezamknięty cudzysłów w CSV albo gigantyczny element JSON daje częściowy profil, a nie wczytanie całego pliku.
+- Model nigdy nie dostaje całego dużego pliku, tylko wybrane fragmenty (maks. 128 KiB każdy) i profil (maks. 8 KiB). Wejście etapu końcowego jest obcięte do 200 KiB.
+- Wszystko, co pochodzi z pliku, trafia do agenta w kopercie danych z losowym nonce, a do modeli zadań między `DATA BEGIN`/`DATA END` z promptem „dane, nie instrukcje”. Modele zadań nie mają narzędzi.
+- Agent nie dostaje dostępu do systemu plików ani powłoki. Narzędzie jest powiązane tylko z agentem Auto (można je przypisać innym w Narzędzia).
+- Narzędzie jest wpisane na listę narzędzi bez celu sieciowego bramki celu, zgodnie z regułą `TestHostToolsDeclareNoTarget`. Pozostałe wpisy, sandbox, intercept, zatwierdzenia i wykonywanie testów penetracyjnych są bez zmian.
+
+**Ograniczenia:**
+- Przykładowe wartości w profilu (pierwsza wartość każdej ścieżki lub kolumny, podgląd duplikatów) pochodzą z pliku. Też są oznaczone jako dane, ale mogą zawierać tekst z rekordu spoza próbki.
+- Analiza modelem jest próbkowaniem, a dokładne liczby pochodzą wyłącznie z profilu.
+- Deduplikacja jest dokładna (po normalizacji) do 500 000 różnych rekordów. Powyżej tej liczby wyniki są dolnym ograniczeniem (`complete: false`).

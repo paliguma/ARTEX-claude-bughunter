@@ -45,6 +45,8 @@ var noTargetTools = strSet(
 	"ghidra_decompile", "ghidra_strings", "ghidra_attack_surface",
 	// the operator runs the command, not the platform
 	"ask_operator",
+	// reads this conversation's uploaded file; model calls go to configured LLM profiles only
+	"analyze_attachment",
 	// recorded traffic
 	"traffic_search", "traffic_get", "traffic_blob", "traffic_messages",
 )

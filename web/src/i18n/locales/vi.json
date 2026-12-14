@@ -2958,5 +2958,6 @@
   "LLM privacy policy": "Chính sách quyền riêng tư LLM",
   "Only profiles declared local receive this task's data.": "Chỉ các hồ sơ được khai báo là cục bộ mới nhận dữ liệu của tác vụ này.",
   "Only profiles declared local receive this conversation's data.": "Chỉ các hồ sơ được khai báo là cục bộ mới nhận dữ liệu của hội thoại này.",
-  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "Hồ sơ vẫn theo liên kết agent và chuỗi mô hình như trước; tác vụ ngoại tuyến vẫn cần một tuyến đã bật dùng từ xa."
+  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "Hồ sơ vẫn theo liên kết agent và chuỗi mô hình như trước; tác vụ ngoại tuyến vẫn cần một tuyến đã bật dùng từ xa.",
+  "Data processing": "Xử lý dữ liệu"
 }

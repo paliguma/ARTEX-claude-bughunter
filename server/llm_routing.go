@@ -734,20 +734,35 @@ func (s *Server) previewLLMRoute(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, d)
 }
 
-// runLLMJob runs one offline job: decide, audit, call the chosen profile once
-// without tools and without failover, and return its text.
-func (s *Server) runLLMJob(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
-		return
-	}
-	req, job, ok := s.parseLLMJobRequest(w, r, true)
-	if !ok {
-		return
-	}
-	d, err := s.decideLLMJob(job, req.llmJobScope, req.ProfileID)
+// llmJobRun is the outcome of one offline job call.
+type llmJobRun struct {
+	Decision   llmroute.Decision
+	DecisionID int64
+	Output     string
+	StopReason string
+	Usage      llm.Usage
+	LatencyMS  int64
+}
+
+// llmJobError is a job that did not produce output; Status is the HTTP status
+// the API answers with and Run carries the decision when one was made.
+type llmJobError struct {
+	Status int
+	Msg    string
+	Run    *llmJobRun
+}
+
+func (e *llmJobError) Error() string { return e.Msg }
+
+// executeLLMJob runs one offline job: decide, audit, call the chosen profile
+// once without tools and without failover, and return its text. It is shared by
+// POST /api/llm/jobs and the chat attachment analysis, so both obey the same
+// routes, privacy policies, Claude quota rules and recording. worker labels the
+// call in LLM Recording ("job_<kind>" when empty).
+func (s *Server) executeLLMJob(ctx context.Context, job llmroute.JobKind, scope llmJobScope, requested *int64, instructions, input, worker string) (*llmJobRun, error) {
+	d, err := s.decideLLMJob(job, scope, requested)
 	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
+		return nil, &llmJobError{Status: 500, Msg: err.Error()}
 	}
 	var release func()
 	if d.Runs() && job.Review() && d.Profile.Locality != llmroute.Local {
@@ -765,7 +780,8 @@ func (s *Server) runLLMJob(w http.ResponseWriter, r *http.Request) {
 	if release != nil {
 		defer release()
 	}
-	decisionID := s.recordLLMRouteDecision(d, req.llmJobScope)
+	run := &llmJobRun{Decision: d}
+	run.DecisionID = s.recordLLMRouteDecision(d, scope)
 	if !d.Runs() {
 		status := http.StatusForbidden
 		switch d.Reason {
@@ -774,31 +790,32 @@ func (s *Server) runLLMJob(w http.ResponseWriter, r *http.Request) {
 		case llmroute.ReasonNoProfile, llmroute.ReasonProfileUnavailable, llmroute.ReasonRouteUnavailable:
 			status = http.StatusServiceUnavailable
 		}
-		writeJSON(w, status, map[string]any{"error": "job not run: " + d.Reason, "decision": d, "decision_id": decisionID})
-		return
+		return nil, &llmJobError{Status: status, Msg: "job not run: " + d.Reason, Run: run}
 	}
 	// The bare profile provider: a routed job never fails over, so its data
 	// can only reach the profile the decision named.
 	prov, _, ok := s.providerForProfile(d.Profile.ID)
 	if !ok {
-		writeErr(w, 503, "the chosen LLM profile could not be built")
-		return
+		return nil, &llmJobError{Status: 503, Msg: "the chosen LLM profile could not be built", Run: run}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), llmJobTimeout)
+	ctx, cancel := context.WithTimeout(ctx, llmJobTimeout)
 	defer cancel()
-	if req.TaskID != "" {
-		ctx = llmrec.WithTaskID(ctx, req.TaskID)
+	if scope.TaskID != "" {
+		ctx = llmrec.WithTaskID(ctx, scope.TaskID)
 	}
-	ctx = llmrec.WithWorker(ctx, "job_"+string(job))
-	ctx = llmrec.WithRoute(ctx, db.LLMRouteTag{Job: string(job), Source: d.Source, Locality: string(d.Profile.Locality), DecisionID: decisionID})
+	if worker == "" {
+		worker = "job_" + string(job)
+	}
+	ctx = llmrec.WithWorker(ctx, worker)
+	ctx = llmrec.WithRoute(ctx, db.LLMRouteTag{Job: string(job), Source: d.Source, Locality: string(d.Profile.Locality), DecisionID: run.DecisionID})
 	user := strings.Builder{}
-	if ins := strings.TrimSpace(req.Instructions); ins != "" {
+	if ins := strings.TrimSpace(instructions); ins != "" {
 		user.WriteString("Operator instructions: ")
 		user.WriteString(ins)
 		user.WriteString("\n\n")
 	}
 	user.WriteString("DATA BEGIN\n")
-	user.WriteString(req.Input)
+	user.WriteString(input)
 	user.WriteString("\nDATA END")
 	started := time.Now()
 	msg, stop, usage, err := prov.Complete(ctx, llm.CompletionRequest{
@@ -807,17 +824,48 @@ func (s *Server) runLLMJob(w http.ResponseWriter, r *http.Request) {
 		MaxTokens: llmJobMaxOutputTokens,
 	})
 	if err != nil {
-		slog.Warn("[llm-routing] job failed", "job", job, "profile", d.Profile.Name, "decision_id", decisionID, "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "decision": d, "decision_id": decisionID})
+		slog.Warn("[llm-routing] job failed", "job", job, "profile", d.Profile.Name, "decision_id", run.DecisionID, "err", err)
+		return nil, &llmJobError{Status: http.StatusBadGateway, Msg: err.Error(), Run: run}
+	}
+	run.Output, run.StopReason, run.Usage = msg.Text(), stop, usage
+	run.LatencyMS = time.Since(started).Milliseconds()
+	return run, nil
+}
+
+// runLLMJob is POST /api/llm/jobs: one offline job through executeLLMJob.
+func (s *Server) runLLMJob(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	req, job, ok := s.parseLLMJobRequest(w, r, true)
+	if !ok {
+		return
+	}
+	run, err := s.executeLLMJob(r.Context(), job, req.llmJobScope, req.ProfileID, req.Instructions, req.Input, "")
+	if err != nil {
+		var je *llmJobError
+		if !errors.As(err, &je) {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if je.Run == nil {
+			writeErr(w, je.Status, je.Msg)
+			return
+		}
+		if je.Status == 503 && je.Run.Decision.Runs() {
+			writeErr(w, je.Status, je.Msg)
+			return
+		}
+		writeJSON(w, je.Status, map[string]any{"error": je.Msg, "decision": je.Run.Decision, "decision_id": je.Run.DecisionID})
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"decision":    d,
-		"decision_id": decisionID,
-		"output":      msg.Text(),
-		"stop_reason": stop,
-		"usage":       usage,
-		"latency_ms":  time.Since(started).Milliseconds(),
+		"decision":    run.Decision,
+		"decision_id": run.DecisionID,
+		"output":      run.Output,
+		"stop_reason": run.StopReason,
+		"usage":       run.Usage,
+		"latency_ms":  run.LatencyMS,
 	})
 }
 

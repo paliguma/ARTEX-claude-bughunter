@@ -2958,5 +2958,6 @@
   "LLM privacy policy": "LLM 隐私策略",
   "Only profiles declared local receive this task's data.": "只有声明为本地的配置才会接收此任务的数据。",
   "Only profiles declared local receive this conversation's data.": "只有声明为本地的配置才会接收此会话的数据。",
-  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "配置照常遵循智能体绑定和模型链；离线作业仍需要启用了远程的路由。"
+  "Profiles follow the agent bindings and model chain as before; offline jobs still need a route with remote enabled.": "配置照常遵循智能体绑定和模型链；离线作业仍需要启用了远程的路由。",
+  "Data processing": "数据处理"
 }
