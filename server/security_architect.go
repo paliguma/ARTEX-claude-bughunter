@@ -17,6 +17,7 @@ import (
 // no WebFetch) lives in agent/chat.go and does not depend on this row.
 func (s *Server) seedSecurityArchitect() error {
 	s.refreshAttachToolSchema()
+	s.upgradeSecurityArchitectPrompt()
 	const flag = "security_architect_seed_v1"
 	tx, err := s.m.pg.Begin()
 	if err != nil {
@@ -78,7 +79,9 @@ func (s *Server) defaultConversationPrivacy(c *db.Conversation) {
 // analyze_attachment (seeded once, first insert only) to the code version
 // with the documentation-set actions, once.
 func (s *Server) refreshAttachToolSchema() {
-	const flag = "tool_schema_refresh_analyze_attachment_docsets_v1"
+	// Bumped whenever the actions or parameters change (v2: coverage modes,
+	// review_status / review_resume / review_cancel).
+	const flag = "tool_schema_refresh_analyze_attachment_coverage_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -87,6 +90,53 @@ func (s *Server) refreshAttachToolSchema() {
 	if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
 		log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
 		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// upgradeSecurityArchitectPrompt moves an installed agent whose prompt is
+// still the unchanged first default to the current default (coverage modes,
+// background reviews, honest scope). A prompt the user edited is kept.
+func (s *Server) upgradeSecurityArchitectPrompt() {
+	const flag = "security_architect_prompt_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	var agentID int64
+	var text string
+	err := s.m.pg.QueryRow(`SELECT a.id, p.template_text FROM agents a JOIN agent_prompts p ON p.id = a.current_prompt_id WHERE a.key = $1`,
+		db.SecurityArchitectAgentKey).Scan(&agentID, &text)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// Not seeded yet (the seed writes the current default) or no prompt row.
+	case err != nil:
+		log.Printf("[security-architect] prompt upgrade: %v", err)
+		return
+	case text != agent.SecurityArchitectPromptV1:
+		log.Printf("[security-architect] prompt was edited; kept as is (the new default is in agent.SecurityArchitectDefaultPrompt)")
+	default:
+		tx, err := s.m.pg.Begin()
+		if err != nil {
+			log.Printf("[security-architect] prompt upgrade: %v", err)
+			return
+		}
+		defer tx.Rollback()
+		var pid int64
+		if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+			VALUES ($1,(SELECT COALESCE(MAX(version),0)+1 FROM agent_prompts WHERE agent_id=$1),$2,'built-in default v2: coverage modes and background reviews','system') RETURNING id`,
+			agentID, agent.SecurityArchitectDefaultPrompt).Scan(&pid); err != nil {
+			log.Printf("[security-architect] prompt upgrade: %v", err)
+			return
+		}
+		if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
+			log.Printf("[security-architect] prompt upgrade: %v", err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			log.Printf("[security-architect] prompt upgrade: %v", err)
+			return
+		}
+		log.Printf("[security-architect] prompt upgraded to the v2 default")
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 }

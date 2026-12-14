@@ -42,17 +42,21 @@ import (
 // refusal handling.
 
 const (
-	settingLLMPrivacyDefault      = "llm_privacy_default_policy"
-	settingLLMSoftQuotaEnabled    = "llm_routing_soft_quota_enabled"
-	settingLLMSoftQuotaThreshold  = "llm_routing_soft_quota_threshold"
-	settingLLMSoftQuotaAction     = "llm_routing_soft_quota_action"
-	settingLLMRemoteReviewMax     = "llm_routing_remote_review_max_concurrency"
-	defaultLLMRemoteReviewMax     = 2
-	maxLLMRemoteReviewMax         = 16
-	llmJobInputMaxBytes           = 256 << 10
-	llmJobInstructionsMaxBytes    = 8 << 10
-	llmJobTimeout                 = 10 * time.Minute
-	llmJobMaxOutputTokens         = 8192
+	settingLLMPrivacyDefault     = "llm_privacy_default_policy"
+	settingLLMSoftQuotaEnabled   = "llm_routing_soft_quota_enabled"
+	settingLLMSoftQuotaThreshold = "llm_routing_soft_quota_threshold"
+	settingLLMSoftQuotaAction    = "llm_routing_soft_quota_action"
+	settingLLMRemoteReviewMax    = "llm_routing_remote_review_max_concurrency"
+	defaultLLMRemoteReviewMax    = 2
+	maxLLMRemoteReviewMax        = 16
+	llmJobInputMaxBytes          = 256 << 10
+	llmJobInstructionsMaxBytes   = 8 << 10
+	llmJobTimeout                = 10 * time.Minute
+	llmJobMaxOutputTokens        = 8192
+	// Documentation jobs answer with long JSON, often on reasoning models
+	// whose thinking counts against the same cap: at 8192 the local model cut
+	// 24 of 26 extraction answers mid-JSON (vm-docs review, 2026-12-14).
+	llmJobDocOutputTokens         = 16384
 	reasonRemoteConcurrencyLimit  = "remote_concurrency_limit"
 	llmRouteSourceAgentBinding    = "agent_binding"
 	llmRouteSourceTaskChain       = "task_chain"
@@ -851,7 +855,7 @@ func (s *Server) executeLLMJobImages(ctx context.Context, job llmroute.JobKind, 
 	msg, stop, usage, err := prov.Complete(ctx, llm.CompletionRequest{
 		System:    []string{llmJobSystemPrompt(job)},
 		Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock(user.String())}}},
-		MaxTokens: llmJobMaxOutputTokens,
+		MaxTokens: llmJobOutputTokens(job),
 	})
 	if err != nil {
 		slog.Warn("[llm-routing] job failed", "job", job, "profile", d.Profile.Name, "decision_id", run.DecisionID, "err", err)
@@ -860,6 +864,15 @@ func (s *Server) executeLLMJobImages(ctx context.Context, job llmroute.JobKind, 
 	run.Output, run.StopReason, run.Usage = msg.Text(), stop, usage
 	run.LatencyMS = time.Since(started).Milliseconds()
 	return run, nil
+}
+
+// llmJobOutputTokens is the output cap of one job call.
+func llmJobOutputTokens(job llmroute.JobKind) int {
+	switch job {
+	case llmroute.JobDocExtract, llmroute.JobDocClassify, llmroute.JobDiagramVision, llmroute.JobArchitectureReview:
+		return llmJobDocOutputTokens
+	}
+	return llmJobMaxOutputTokens
 }
 
 // runLLMJob is POST /api/llm/jobs: one offline job through executeLLMJob.

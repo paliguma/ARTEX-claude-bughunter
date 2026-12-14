@@ -119,6 +119,7 @@ var reportText = map[string]map[string]string{
 		"duplicate_file": "%[1]s – identyczna treść jak %[3]s (przeanalizowano raz)",
 		"diagram_only":   "%[1]s – element diagramu „%[3]s” nie występuje w żadnym dokumencie tekstowym",
 		"doclinks_none":  "Brak odnośników między plikami.",
+		"more_links":     "oraz %d kolejnych z %d odnośników tego rodzaju (%s); pełna lista: docset_index. Często to identyfikatory nadawane przez generator strony, nieobecne w źródłach Markdown.",
 		"stride_S":       "Podszywanie (S)",
 		"stride_T":       "Manipulacja (T)",
 		"stride_R":       "Wypieranie się (R)",
@@ -129,6 +130,8 @@ var reportText = map[string]map[string]string{
 		"o_text":         "tekst",
 		"o_diagram":      "diagram (jawnie)",
 		"o_vision":       "odczyt wizualny",
+		"o_geometry":     "diagram (wniosek z geometrii)",
+		"more_calls":     "wcześniejszych wywołań (pełna lista w coverage.json)",
 	},
 	"en": {
 		"title":          "Security architecture review and threat model",
@@ -233,6 +236,7 @@ var reportText = map[string]map[string]string{
 		"duplicate_file": "%[1]s - same content as %[3]s (analyzed once)",
 		"diagram_only":   "%[1]s - diagram element %[3]q is not mentioned in any text document",
 		"doclinks_none":  "No links between files.",
+		"more_links":     "and %d more of %d links of this kind (%s); full list: docset_index. Often ids given by the site generator that the Markdown sources do not define.",
 		"stride_S":       "Spoofing (S)",
 		"stride_T":       "Tampering (T)",
 		"stride_R":       "Repudiation (R)",
@@ -243,6 +247,8 @@ var reportText = map[string]map[string]string{
 		"o_text":         "text",
 		"o_diagram":      "diagram (explicit)",
 		"o_vision":       "visual reading",
+		"o_geometry":     "diagram (inferred from geometry)",
+		"more_calls":     "earlier calls (full list in coverage.json)",
 	},
 }
 
@@ -321,7 +327,7 @@ func itemConfidence(it *mItem) string {
 	switch {
 	case it.Evidence == "documented" && len(it.Refs) > 0 && !strings.Contains(it.Origin, "vision"):
 		return "high"
-	case it.Origin == "vision":
+	case it.Origin == "vision" || it.Origin == "geometry":
 		return "low"
 	}
 	return "medium"
@@ -431,8 +437,17 @@ func (rr *reviewRun) renderReport() string {
 	for _, n := range rr.notes {
 		fmt.Fprintf(&b, "- %s: %s\n", t("notes"), n)
 	}
+	if rr.cov != nil {
+		rr.coverageSection(&b)
+	}
 	fmt.Fprintf(&b, "\n**%s**\n\n", t("models"))
-	for _, u := range rr.runner.used {
+	used := rr.runner.used
+	if len(used) > 60 {
+		// Per-unit calls are listed in the coverage table and coverage.json.
+		fmt.Fprintf(&b, "- … %d %s\n", len(used)-60, t("more_calls"))
+		used = used[len(used)-60:]
+	}
+	for _, u := range used {
 		line := fmt.Sprintf("- %s – `%s` → %s", u.Stage, u.Job, u.Model)
 		if u.DecisionID > 0 {
 			line += fmt.Sprintf(" (#%d)", u.DecisionID)

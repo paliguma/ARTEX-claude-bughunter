@@ -64,21 +64,24 @@ type SVGRelation struct {
 
 // SVGDoc is the extracted content of an SVG file.
 type SVGDoc struct {
-	Title      string         `json:"title,omitempty"`
-	Desc       string         `json:"desc,omitempty"`
-	Width      string         `json:"width,omitempty"`
-	Height     string         `json:"height,omitempty"`
-	ViewBox    string         `json:"view_box,omitempty"`
-	Generator  string         `json:"generator,omitempty"`
-	Elements   map[string]int `json:"elements"`
-	Labels     []SVGLabel     `json:"labels"`
-	Nodes      []SVGNode      `json:"nodes,omitempty"`
-	Relations  []SVGRelation  `json:"relations,omitempty"`
-	Connectors int            `json:"unresolved_connectors"` // arrows/lines with markers and no declared endpoints
-	Links      []string       `json:"links,omitempty"`       // href values, recorded only
-	Security   []string       `json:"security_notes,omitempty"`
-	ParseError string         `json:"parse_error,omitempty"`
-	Partial    bool           `json:"partial,omitempty"`
+	Title     string         `json:"title,omitempty"`
+	Desc      string         `json:"desc,omitempty"`
+	Width     string         `json:"width,omitempty"`
+	Height    string         `json:"height,omitempty"`
+	ViewBox   string         `json:"view_box,omitempty"`
+	Generator string         `json:"generator,omitempty"`
+	Elements  map[string]int `json:"elements"`
+	Labels    []SVGLabel     `json:"labels"`
+	Nodes     []SVGNode      `json:"nodes,omitempty"`
+	Relations []SVGRelation  `json:"relations,omitempty"`
+	// Inferred are arrows matched to boxes by their drawn position (see
+	// svggeom.go): an inference from geometry, never a declared relation.
+	Inferred   []SVGRelation `json:"inferred_relations,omitempty"`
+	Connectors int           `json:"unresolved_connectors"` // arrows/lines with markers matched to no endpoint
+	Links      []string      `json:"links,omitempty"`       // href values, recorded only
+	Security   []string      `json:"security_notes,omitempty"`
+	ParseError string        `json:"parse_error,omitempty"`
+	Partial    bool          `json:"partial,omitempty"`
 }
 
 var (
@@ -98,6 +101,8 @@ type svgFrame struct {
 	edge    int    // index into Relations, -1
 	textBuf *strings.Builder
 	line    int
+	tx      bool              // this element or an ancestor is transformed: coordinates are not absolute
+	gattrs  map[string]string // position attributes of an untransformed <text>
 }
 
 // ParseSVG reads at most MaxSVGBytes of r.
@@ -134,6 +139,7 @@ func parseSVGBytes(data []byte) *SVGDoc {
 	dec := newSVGDecoder(data)
 	var stack []*svgFrame
 	nodeByID := map[string]int{}
+	geom := &svgGeom{}
 	rootSeen := false
 	var drawio string
 	for {
@@ -235,6 +241,10 @@ func parseSVGBytes(data []byte) *SVGDoc {
 			f := &svgFrame{name: name, id: attrs["id"], class: attrs["class"], node: -1, edge: -1, line: line}
 			if len(stack) > 0 {
 				f.group = stack[len(stack)-1].group
+				f.tx = stack[len(stack)-1].tx
+			}
+			if attrs["transform"] != "" || name == "symbol" || name == "marker" || name == "pattern" || name == "defs" || name == "svg" && len(stack) > 0 {
+				f.tx = true // shapes here are not drawn at their own coordinates
 			}
 			classes := " " + strings.ToLower(f.class) + " "
 			// Graphviz: <g class="node"><title>A</title>, <g class="edge"><title>A->B</title>.
@@ -277,6 +287,14 @@ func parseSVGBytes(data []byte) *SVGDoc {
 			if f.edge < 0 && (name == "line" || name == "path" || name == "polyline") &&
 				(attrs["marker-end"] != "" || attrs["marker-start"] != "" || strings.Contains(attrs["style"], "marker")) {
 				d.Connectors++
+			}
+			if !f.tx && f.edge < 0 && f.node < 0 && len(stack) > 0 {
+				switch name {
+				case "rect", "line", "polyline", "path":
+					geom.element(name, attrs, line)
+				case "text":
+					f.gattrs = map[string]string{"x": attrs["x"], "y": attrs["y"], "text-anchor": attrs["text-anchor"]}
+				}
 			}
 			for _, k := range []string{"aria-label", "data-label"} {
 				if v := strings.TrimSpace(attrs[k]); v != "" {
@@ -352,6 +370,9 @@ func parseSVGBytes(data []byte) *SVGDoc {
 				}
 			default:
 				d.addLabel(SVGLabel{Text: clip(text, 300), Line: f.line, Group: f.group})
+				if f.gattrs != nil {
+					geom.text(f.gattrs, text)
+				}
 				// The first label inside a node or an edge names it.
 				for i := len(stack) - 1; i >= 0; i-- {
 					if stack[i].node >= 0 {
@@ -372,6 +393,11 @@ func parseSVGBytes(data []byte) *SVGDoc {
 	}
 	if drawio != "" {
 		d.parseDrawio(drawio, note)
+	} else if len(d.Relations) == 0 && len(geom.arrows) > 0 {
+		// Only for drawings that declare nothing: declared relations win.
+		rels, unresolved := geom.resolve()
+		d.Inferred = rels
+		d.Connectors = max(0, d.Connectors-(len(geom.arrows)-unresolved))
 	}
 	// Mermaid edges name node ids; show the labels the nodes carry.
 	names := map[string]string{}
@@ -559,9 +585,11 @@ func lastSeg(ns string) string {
 // ---- sanitizer -----------------------------------------------------------------------
 
 // svgAllowed lists the elements kept by SanitizeSVG: shapes, text, grouping
-// and paint servers. Everything else (script, style, foreignObject, image, a,
+// and paint servers. Everything else (script, foreignObject, image, a,
 // iframe, animation, ...) is dropped with its content, except a, switch and
-// foreignObject text which are kept as plain groups / text.
+// foreignObject text which are kept as plain groups / text. A <style> sheet is
+// rebuilt from its plain presentation rules only (sanitizeCSS), so the
+// rendering keeps the diagram's colors without anything that could load.
 var svgAllowed = map[string]bool{
 	"svg": true, "g": true, "defs": true, "title": true, "desc": true, "symbol": true, "use": true, "switch": true,
 	"rect": true, "circle": true, "ellipse": true, "line": true, "polyline": true, "polygon": true, "path": true,
@@ -576,7 +604,8 @@ func svgAttrDenied(k string) bool {
 
 // SanitizeSVG rebuilds the document from an allowlist of elements and
 // attributes, for local rasterization only. Removed: scripts, event
-// handlers, styles and CSS with url() other than #fragment, foreignObject
+// handlers, CSS with url() other than #fragment, at-rules and properties
+// outside a presentation allowlist, foreignObject
 // (its text is kept as a <text> element), images, links (their content is
 // kept), and every href that is not a #fragment. The original file is never
 // changed; the result references nothing outside itself.
@@ -591,10 +620,11 @@ func SanitizeSVG(data []byte) ([]byte, error) {
 		keep    bool // element written
 		drop    bool // element and content dropped
 		foreign bool // collecting text of a foreignObject
+		style   bool // collecting a <style> sheet
 		x, y    string
 	}
 	var stack []frame
-	var foreignText strings.Builder
+	var foreignText, styleText strings.Builder
 	dropping := 0
 	root := false
 	for {
@@ -622,6 +652,16 @@ func SanitizeSVG(data []byte) ([]byte, error) {
 			inForeign := len(stack) > 0 && stack[len(stack)-1].foreign
 			if inForeign {
 				stack = append(stack, frame{foreign: true})
+				continue
+			}
+			if inStyle := len(stack) > 0 && stack[len(stack)-1].style; inStyle {
+				dropping = 1 // markup inside a style sheet
+				stack = append(stack, frame{drop: true})
+				continue
+			}
+			if name == "style" && root {
+				styleText.Reset()
+				stack = append(stack, frame{style: true})
 				continue
 			}
 			if name == "foreignobject" {
@@ -680,6 +720,20 @@ func SanitizeSVG(data []byte) ([]byte, error) {
 			switch {
 			case f.drop:
 				dropping--
+			case f.style:
+				// Only plain presentation rules survive (sanitizeCSS).
+				if css, _ := sanitizeCSS(styleText.String()); css != "" {
+					se := xml.StartElement{Name: xml.Name{Local: "style"}}
+					if err := enc.EncodeToken(se); err != nil {
+						return nil, err
+					}
+					if err := enc.EncodeToken(xml.CharData(css)); err != nil {
+						return nil, err
+					}
+					if err := enc.EncodeToken(se.End()); err != nil {
+						return nil, err
+					}
+				}
 			case f.foreign && (len(stack) == 0 || !stack[len(stack)-1].foreign):
 				// End of a foreignObject: its text becomes a <text> element.
 				txt := strings.Join(strings.Fields(foreignText.String()), " ")
@@ -711,6 +765,12 @@ func SanitizeSVG(data []byte) ([]byte, error) {
 			if len(stack) > 0 && stack[len(stack)-1].foreign {
 				if foreignText.Len() < 4096 {
 					foreignText.Write(t)
+				}
+				continue
+			}
+			if len(stack) > 0 && stack[len(stack)-1].style {
+				if styleText.Len() < 256<<10 {
+					styleText.Write(t)
 				}
 				continue
 			}

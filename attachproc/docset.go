@@ -267,7 +267,7 @@ func extractEntry(f *zip.File, dst *os.Root, target string, lim ZipLimits, total
 
 // IndexVersion changes when the index layout changes; an index of another
 // version is rebuilt.
-const IndexVersion = 1
+const IndexVersion = 2
 
 // DocLink is a link between files of the set (or out of it).
 type DocLink struct {
@@ -280,6 +280,10 @@ type DocLink struct {
 	Kind     string `json:"kind"` // doc | anchor | external | mail | outside | missing | missing_anchor | reference_missing
 	Resolved string `json:"resolved,omitempty"`
 	Anchor   string `json:"anchor,omitempty"`
+	// Via says how a link that does not resolve literally was matched:
+	// "md_for_html" (x.html -> x.md beside it), "basename" (the only file of
+	// the set with that name, for docs published flat but kept in folders).
+	Via string `json:"via,omitempty"`
 }
 
 // DocSection is a section of a Markdown file in the index.
@@ -526,8 +530,10 @@ func BuildIndex(src DocSource) (*DocIndex, error) {
 	}
 	// Links between files.
 	present := map[string]*DocFile{}
+	byName := nameIndex{}
 	for i := range x.Files {
 		present[x.Files[i].Path] = &x.Files[i]
+		byName.add(x.Files[i].Path)
 	}
 	for _, f := range x.Files {
 		d := docs[f.Path]
@@ -549,6 +555,11 @@ func BuildIndex(src DocSource) (*DocIndex, error) {
 			case "relative":
 				p, a := SplitLinkTarget(l.Target)
 				res, ok := resolveRel(f.Path, p)
+				if ok && present[res] == nil && present[strings.TrimSuffix(res, "/")+"/README.md"] == nil {
+					if alt, via := byName.lookup(res, present); alt != "" {
+						res, dl.Via = alt, via
+					}
+				}
 				switch {
 				case !ok:
 					dl.Kind = "outside"
@@ -606,12 +617,67 @@ func hasAnchor(f *DocFile, a string) bool {
 	if a == "" {
 		return true
 	}
+	fa := foldAnchor(a)
 	for _, s := range f.Sections {
-		if s.Anchor == a {
+		// Site generators often transliterate heading ids ("Obciążenie" ->
+		// #obciazenie) where GitHub keeps the letters (#obciążenie).
+		if s.Anchor == a || foldAnchor(s.Anchor) == fa {
 			return true
 		}
 	}
 	return strings.HasPrefix(a, "l") && strings.Trim(a[1:], "0123456789-l") == "" // #L10-L20 line anchors
+}
+
+// nameIndex finds files by base name, for documentation published as a flat
+// site (pages/x.html, assets/y.svg) but uploaded with its source folders.
+type nameIndex map[string][]string
+
+func (n nameIndex) add(p string) {
+	k := strings.ToLower(path.Base(p))
+	n[k] = append(n[k], p)
+}
+
+// lookup maps a link target that does not exist literally: x.html/x.htm to
+// x.md (or .markdown) in the same folder, else to the only file of the set
+// with that base name. Ambiguous names stay unresolved.
+func (n nameIndex) lookup(res string, present map[string]*DocFile) (string, string) {
+	ext := strings.ToLower(path.Ext(res))
+	var names []string
+	if ext == ".html" || ext == ".htm" {
+		stem := strings.TrimSuffix(res, path.Ext(res))
+		for _, e := range []string{".md", ".markdown"} {
+			if present[stem+e] != nil {
+				return stem + e, "md_for_html"
+			}
+			names = append(names, path.Base(stem)+e)
+		}
+	} else {
+		names = append(names, path.Base(res))
+	}
+	for _, nm := range names {
+		if l := n[strings.ToLower(nm)]; len(l) == 1 {
+			return l[0], "basename"
+		}
+	}
+	return "", ""
+}
+
+var anchorFold = strings.NewReplacer(
+	"ą", "a", "ć", "c", "ę", "e", "ł", "l", "ń", "n", "ó", "o", "ś", "s", "ź", "z", "ż", "z",
+	"ä", "a", "à", "a", "á", "a", "â", "a", "ã", "a", "å", "a", "č", "c", "ç", "c", "ď", "d",
+	"é", "e", "è", "e", "ê", "e", "ë", "e", "ě", "e", "í", "i", "ì", "i", "î", "i", "ï", "i",
+	"ň", "n", "ñ", "n", "ö", "o", "ò", "o", "ô", "o", "õ", "o", "ø", "o", "ř", "r", "š", "s",
+	"ß", "ss", "ť", "t", "ü", "u", "ù", "u", "ú", "u", "û", "u", "ů", "u", "ý", "y", "ž", "z")
+
+// foldAnchor compares heading anchors without diacritics and separators.
+func foldAnchor(a string) string {
+	a = anchorFold.Replace(strings.ToLower(a))
+	return strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' {
+			return -1
+		}
+		return r
+	}, a)
 }
 
 // resolveRel resolves a relative link of file from; ok=false when it leaves

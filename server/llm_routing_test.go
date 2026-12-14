@@ -30,6 +30,8 @@ type mockRouteProvider struct {
 	reqs []llm.CompletionRequest
 	// reply, when set, produces the answer from the request.
 	reply func(llm.CompletionRequest) string
+	// stop, when set, gives the stop reason ("max_tokens" plays a cut answer).
+	stop func(llm.CompletionRequest) string
 }
 
 func (p *mockRouteProvider) calls() int {
@@ -47,14 +49,18 @@ func (p *mockRouteProvider) last() llm.CompletionRequest {
 func (p *mockRouteProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.mu.Lock()
 	p.reqs = append(p.reqs, req)
-	reply := p.reply
+	reply, stopFn := p.reply, p.stop
 	p.mu.Unlock()
 	text := "answer from " + p.name
 	if reply != nil {
 		text = reply(req)
 	}
+	stop := "end_turn"
+	if stopFn != nil {
+		stop = stopFn(req)
+	}
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(text)}},
-		"end_turn", llm.Usage{InputTokens: 12, OutputTokens: 4}, nil
+		stop, llm.Usage{InputTokens: 12, OutputTokens: 4}, nil
 }
 
 func (p *mockRouteProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {

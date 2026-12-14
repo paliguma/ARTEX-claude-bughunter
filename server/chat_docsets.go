@@ -118,7 +118,7 @@ func readIndex(r *os.Root) (*attachproc.DocIndex, error) {
 		return nil, err
 	}
 	if x.Version != attachproc.IndexVersion {
-		return nil, errors.New("index of an older version")
+		return nil, errOldIndex
 	}
 	return &x, nil
 }
@@ -164,7 +164,13 @@ type docsetBuildResult struct {
 // content), so an unchanged section is not analyzed again.
 func (s *Server) docsetBuild(convID int64, name string, files []string) (*docsetBuildResult, error) {
 	mu := docsetLock(convID, name)
-	mu.Lock()
+	if !mu.TryLock() {
+		// A review in the background holds the set for its whole run.
+		if runningReviewJob(convID, name) != nil {
+			return nil, errors.New("a review of this documentation set is running in the background; wait for it (action=review_status) or stop it (action=review_cancel) before rebuilding the set")
+		}
+		return nil, errors.New("this documentation set is being built or reviewed; wait for it to finish")
+	}
 	defer mu.Unlock()
 	if len(files) == 0 {
 		all, err := s.uploadNames(convID)
@@ -335,11 +341,44 @@ func (s *Server) loadDocset(convID int64, name string) (*os.Root, *attachproc.Do
 		return nil, nil, err
 	}
 	x, err := readIndex(set)
+	if errors.Is(err, errOldIndex) {
+		// An index of an older layout: rebuild it from the set's own files
+		// (the originals are unchanged), keeping where they came from.
+		x, err = reindexDocset(set)
+	}
 	if err != nil {
 		set.Close()
 		return nil, nil, fmt.Errorf("documentation set %q has no usable index (%v); run action=docset_build", name, err)
 	}
 	return set, x, nil
+}
+
+var errOldIndex = errors.New("index of an older version")
+
+func reindexDocset(set *os.Root) (*attachproc.DocIndex, error) {
+	var old struct {
+		Sources []string             `json:"sources"`
+		Skipped []attachproc.ZipSkip `json:"skipped"`
+	}
+	if f, err := set.Open("index.json"); err == nil {
+		_ = json.NewDecoder(io.LimitReader(f, 64<<20)).Decode(&old)
+		f.Close()
+	}
+	files, err := set.OpenRoot("files")
+	if err != nil {
+		return nil, err
+	}
+	x, err := attachproc.BuildIndex(attachproc.RootSource{Root: files})
+	files.Close()
+	if err != nil {
+		return nil, err
+	}
+	x.Sources, x.Skipped = old.Sources, old.Skipped
+	blob, _ := json.Marshal(x)
+	if err := writeRootFile(set, "index.json", blob); err != nil {
+		return nil, err
+	}
+	return x, nil
 }
 
 // ---- text access ----------------------------------------------------------------
@@ -441,8 +480,21 @@ func diagramText(f *attachproc.DocFile, limit int) string {
 			}
 		}
 	}
+	if len(d.Inferred) > 0 {
+		b.WriteString("Connections inferred by code from the drawing geometry (arrow ends matched to the boxes they touch; not declared by the file, treat as inferred):\n")
+		for _, r := range d.Inferred {
+			fmt.Fprintf(&b, "- %s -> %s", r.From, r.To)
+			if r.Label != "" {
+				fmt.Fprintf(&b, " [%s]", r.Label)
+			}
+			b.WriteString("\n")
+			if b.Len() > limit {
+				break
+			}
+		}
+	}
 	if d.Connectors > 0 {
-		fmt.Fprintf(&b, "Connectors drawn without declared endpoints: %d (their endpoints are not known from the file)\n", d.Connectors)
+		fmt.Fprintf(&b, "Connectors drawn without declared or matched endpoints: %d (their endpoints are not known from the file)\n", d.Connectors)
 	}
 	b.WriteString("Text labels (grouping in brackets):\n")
 	seen := map[string]bool{}
@@ -547,6 +599,9 @@ type docsetRequest struct {
 	Language      string   `json:"language"`
 	Chunk         *int     `json:"chunk"`
 	MaxCalls      int      `json:"max_chunks"`
+	Coverage      string   `json:"coverage"`
+	WaitSeconds   *int     `json:"wait_seconds"`
+	RetryPartial  bool     `json:"retry_partial"`
 }
 
 func (s *Server) docsetAction(ctx context.Context, convID int64, action string, req docsetRequest) (actool.Result, error) {
@@ -591,7 +646,13 @@ func (s *Server) docsetAction(ctx context.Context, convID int64, action string, 
 	case "docset_ask":
 		return s.docsetAsk(ctx, convID, name, req)
 	case "security_review":
-		return s.securityReview(ctx, convID, name, req)
+		return s.securityReview(ctx, convID, name, req, false)
+	case "review_resume":
+		return s.securityReview(ctx, convID, name, req, true)
+	case "review_status":
+		return s.reviewStatus(convID, name)
+	case "review_cancel":
+		return s.reviewCancel(convID, name)
 	case "report":
 		return s.docsetReport(convID, name, req)
 	case "render_diagrams":

@@ -178,7 +178,10 @@ func parseVisionResponse(data []byte) (llm.Message, string, llm.Usage, error) {
 	var r struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				// A string on most servers; some return a list of parts.
+				Content   json.RawMessage `json:"content"`
+				Refusal   string          `json:"refusal"`
+				Reasoning string          `json:"reasoning"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -204,11 +207,46 @@ func parseVisionResponse(data []byte) (llm.Message, string, llm.Usage, error) {
 	if c.FinishReason == "length" {
 		stop = "max_tokens"
 	}
+	text := visionContentText(c.Message.Content)
+	if text == "" && c.Message.Refusal != "" {
+		return llm.Message{}, "", llm.Usage{}, fmt.Errorf("vision provider: the model refused: %s", clipVisionError([]byte(c.Message.Refusal)))
+	}
+	if text == "" && stop == "max_tokens" {
+		// A reasoning model spent the whole output budget before answering.
+		return llm.Message{}, stop, llm.Usage{InputTokens: r.Usage.PromptTokens, OutputTokens: r.Usage.CompletionTokens},
+			errors.New("vision provider: the output limit was reached before any answer (reasoning used the whole budget)")
+	}
 	msg := llm.Message{Role: llm.RoleAssistant}
-	if c.Message.Content != "" {
-		msg.Content = []llm.ContentBlock{llm.TextBlock(c.Message.Content)}
+	if text != "" {
+		msg.Content = []llm.ContentBlock{llm.TextBlock(text)}
 	}
 	return msg, stop, llm.Usage{InputTokens: r.Usage.PromptTokens, OutputTokens: r.Usage.CompletionTokens}, nil
+}
+
+// visionContentText reads message content given as a string or as a list of
+// {"type":"text","text":...} parts.
+func visionContentText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		for _, p := range parts {
+			if p.Text != "" && (p.Type == "" || p.Type == "text" || p.Type == "output_text") {
+				b.WriteString(p.Text)
+			}
+		}
+		return b.String()
+	}
+	return ""
 }
 
 func clipVisionError(b []byte) string {

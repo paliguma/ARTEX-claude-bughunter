@@ -29,8 +29,14 @@ import (
 const (
 	svgRenderTimeout = 20 * time.Second
 	svgRenderWidth   = "1600"
+	svgRenderSmall   = "1000"  // second try when the PNG is larger than svgRenderSoftMax
+	svgRenderSoftMax = 4 << 20 // vision endpoints often refuse larger images
 	svgRenderMaxPNG  = 8 << 20
 )
+
+// svgRenderVersion invalidates renderings made by an older sanitizer (v1
+// dropped every style sheet, which drew most diagrams as black boxes).
+const svgRenderVersion = ":r2"
 
 var errNoRasterizer = errors.New("rsvg-convert is not installed: diagrams are analyzed from their extracted text only")
 
@@ -48,15 +54,24 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return c.Buffer.Write(p)
 }
 
-// rasterizeSVG renders sanitized SVG bytes to PNG.
+// rasterizeSVG renders sanitized SVG bytes to PNG on a white background.
 func rasterizeSVG(ctx context.Context, sanitized []byte) ([]byte, error) {
+	return rasterizeSVGOn(ctx, sanitized, "white", svgRenderWidth)
+}
+
+// rasterizeSVGOn renders on the given background (a color validated by
+// attachproc.SVGBackground: light text drawn for a dark page stays legible).
+func rasterizeSVGOn(ctx context.Context, sanitized []byte, background, width string) ([]byte, error) {
+	if background == "" {
+		background = "white"
+	}
 	bin, err := exec.LookPath("rsvg-convert")
 	if err != nil {
 		return nil, errNoRasterizer
 	}
 	ctx, cancel := context.WithTimeout(ctx, svgRenderTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--format=png", "--width="+svgRenderWidth, "--keep-aspect-ratio", "--background-color=white")
+	cmd := exec.CommandContext(ctx, bin, "--format=png", "--width="+width, "--keep-aspect-ratio", "--background-color="+background)
 	cmd.Stdin = bytes.NewReader(sanitized)
 	out := &cappedBuffer{limit: svgRenderMaxPNG}
 	var stderr cappedBuffer
@@ -88,7 +103,7 @@ func renderedName(p string) string {
 func (s *Server) renderDocsetDiagram(ctx context.Context, dt *docText, rendered *os.Root, f *attachproc.DocFile) ([]byte, string, error) {
 	name := renderedName(f.Path)
 	shaName := name + ".sha256"
-	if prev, err := rendered.ReadFile(shaName); err == nil && strings.TrimSpace(string(prev)) == f.SHA256 {
+	if prev, err := rendered.ReadFile(shaName); err == nil && strings.TrimSpace(string(prev)) == f.SHA256+svgRenderVersion {
 		if png, err := rendered.ReadFile(name); err == nil && len(png) > 0 {
 			return png, "rendered/" + name, nil
 		}
@@ -101,14 +116,20 @@ func (s *Server) renderDocsetDiagram(ctx context.Context, dt *docText, rendered 
 	if err != nil {
 		return nil, "", fmt.Errorf("sanitize: %w", err)
 	}
-	png, err := rasterizeSVG(ctx, clean)
+	bg := attachproc.SVGBackground(raw)
+	png, err := rasterizeSVGOn(ctx, clean, bg, svgRenderWidth)
+	if err == nil && len(png) > svgRenderSoftMax {
+		if small, err2 := rasterizeSVGOn(ctx, clean, bg, svgRenderSmall); err2 == nil {
+			png = small
+		}
+	}
 	if err != nil {
 		return nil, "", err
 	}
 	if err := writeRootFile(rendered, name, png); err != nil {
 		return nil, "", err
 	}
-	_ = writeRootFile(rendered, shaName, []byte(f.SHA256))
+	_ = writeRootFile(rendered, shaName, []byte(f.SHA256+svgRenderVersion))
 	return png, "rendered/" + name, nil
 }
 

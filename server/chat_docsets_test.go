@@ -196,7 +196,9 @@ func TestSecurityReviewOfDocumentationSet(t *testing.T) {
 			t.Fatalf("remote request %d ran a whole-set job while a sensitive file was in scope", i)
 		}
 	}
-	if !strings.Contains(out, "forced to local models") || !strings.Contains(out, "result reused") || f.qwen.calls() == qBefore {
+	// Unit results are reused by content (no model call); the stages that
+	// still hold the sensitive file are forced local.
+	if !strings.Contains(out, "forced to local models") || !strings.Contains(out, "reused from earlier runs") || f.qwen.calls() < qBefore {
 		t.Fatalf("forced-local / reuse not reported: %.2500s", out)
 	}
 

@@ -76,10 +76,52 @@ func imagesKey(images [][]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// callResult is one job call, run or reused.
+type callResult struct {
+	Output     string
+	Stop       string // stop reason; "max_tokens" = the output was cut by the cap
+	InTokens   int
+	OutTokens  int
+	Model      string
+	DecisionID int64
+	LatencyMS  int64
+	Reused     bool
+}
+
+// Truncated reports an answer cut by the output cap.
+func (c callResult) Truncated() bool { return c.Stop == "max_tokens" || c.Stop == "length" }
+
 // run executes one job. The cache key binds the job, the profile the router
 // picks now, the instructions and the input, so a cached output is only
 // reused for exactly the same request to the same model.
 func (r *docRunner) run(stage string, job llmroute.JobKind, scope llmJobScope, instructions, input string, images [][]byte) (string, error) {
+	res, err := r.call(stage, job, scope, instructions, input, images, nil)
+	return res.Output, err
+}
+
+// runJSON runs a job whose answer must be JSON and decodes it into v. Only an
+// answer that decodes is cached, and a cached answer that does not decode
+// (left by an older version) is not reused.
+func (r *docRunner) runJSON(stage string, job llmroute.JobKind, scope llmJobScope, instructions, input string, images [][]byte, v any) (callResult, error) {
+	valid := func(out string, stop string) bool {
+		return stop != "max_tokens" && decodeModelJSON(out, v) == nil
+	}
+	res, err := r.call(stage, job, scope, instructions, input, images, valid)
+	if err != nil {
+		return res, err
+	}
+	if derr := decodeModelJSON(res.Output, v); derr != nil {
+		if res.Truncated() {
+			return res, fmt.Errorf("the answer was cut by the output limit (%d tokens) before the JSON ended", res.OutTokens)
+		}
+		return res, fmt.Errorf("the answer is not the requested JSON: %v", derr)
+	}
+	return res, nil
+}
+
+// call runs or reuses one job. valid, when set, decides whether an output
+// may be cached (and whether a cached one may be reused).
+func (r *docRunner) call(stage string, job llmroute.JobKind, scope llmJobScope, instructions, input string, images [][]byte, valid func(out, stop string) bool) (callResult, error) {
 	if scope.ForceLocal {
 		r.forced++
 	}
@@ -88,12 +130,12 @@ func (r *docRunner) run(stage string, job llmroute.JobKind, scope llmJobScope, i
 		keyInput += "\x00images:" + imagesKey(images)
 	}
 	if d, err := r.s.decideLLMJob(job, scope, nil); err == nil && d.Runs() {
-		if out, ok := r.cacheGet(attachResultKey(job, d.Profile.ID, instructions, keyInput)); ok {
+		if out, ok := r.cacheGet(attachResultKey(job, d.Profile.ID, instructions, keyInput)); ok && (valid == nil || valid(out, "")) {
 			use := attachJobUse{Stage: stage, Job: string(job), Model: modelLabel(d), Source: d.Source, Reused: true}
 			r.used = append(r.used, use)
 			r.prog.emit(false, fmt.Sprintf("%s: %s - identical input already analyzed by %s, result reused (no model call)", r.label, stage, use.Model),
 				map[string]any{"stage": stage, "job": job, "model": use.Model, "reused": true})
-			return out, nil
+			return callResult{Output: out, Model: use.Model, Reused: true}, nil
 		}
 	}
 	started := time.Now()
@@ -101,8 +143,10 @@ func (r *docRunner) run(stage string, job llmroute.JobKind, scope llmJobScope, i
 	use := attachJobUse{Stage: stage, Job: string(job)}
 	if err != nil {
 		var je *llmJobError
+		cr := callResult{}
 		if errors.As(err, &je) && je.Run != nil {
 			use.Model, use.Source, use.DecisionID = modelLabel(je.Run.Decision), je.Run.Decision.Source, je.Run.DecisionID
+			cr.Model, cr.DecisionID = use.Model, use.DecisionID
 			if je.Run.Decision.Detail != "" {
 				err = fmt.Errorf("%s (%s)", je.Msg, je.Run.Decision.Detail)
 			}
@@ -111,14 +155,23 @@ func (r *docRunner) run(stage string, job llmroute.JobKind, scope llmJobScope, i
 		r.used = append(r.used, use)
 		r.prog.emit(true, fmt.Sprintf("%s: %s - job %s not completed: %s", r.label, stage, job, clipText(err.Error(), 200)),
 			map[string]any{"stage": stage, "job": job, "error": err.Error(), "decision_id": use.DecisionID})
-		return "", err
+		cr.LatencyMS = time.Since(started).Milliseconds()
+		return cr, err
 	}
-	r.cachePut(attachResultKey(job, res.Decision.Profile.ID, instructions, keyInput), res.Output)
+	if valid == nil || valid(res.Output, res.StopReason) {
+		r.cachePut(attachResultKey(job, res.Decision.Profile.ID, instructions, keyInput), res.Output)
+	}
 	use.Model, use.Source, use.DecisionID, use.LatencyMS = modelLabel(res.Decision), res.Decision.Source, res.DecisionID, time.Since(started).Milliseconds()
 	r.used = append(r.used, use)
-	r.prog.emit(false, fmt.Sprintf("%s: %s - %s via %s, %.1fs", r.label, stage, job, use.Model, float64(use.LatencyMS)/1000),
-		map[string]any{"stage": stage, "job": job, "model": use.Model, "source": use.Source, "decision_id": use.DecisionID, "latency_ms": use.LatencyMS})
-	return res.Output, nil
+	cut := ""
+	if res.StopReason == "max_tokens" {
+		cut = " (answer cut by the output limit)"
+	}
+	r.prog.emit(false, fmt.Sprintf("%s: %s - %s via %s, %.1fs%s", r.label, stage, job, use.Model, float64(use.LatencyMS)/1000, cut),
+		map[string]any{"stage": stage, "job": job, "model": use.Model, "source": use.Source, "decision_id": use.DecisionID, "latency_ms": use.LatencyMS,
+			"stop_reason": res.StopReason, "input_tokens": res.Usage.InputTokens, "output_tokens": res.Usage.OutputTokens})
+	return callResult{Output: res.Output, Stop: res.StopReason, InTokens: res.Usage.InputTokens, OutTokens: res.Usage.OutputTokens,
+		Model: use.Model, DecisionID: use.DecisionID, LatencyMS: use.LatencyMS}, nil
 }
 
 func (r *docRunner) modelsText() string {
