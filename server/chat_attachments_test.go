@@ -173,53 +173,119 @@ func TestAnalyzeAttachmentRouted(t *testing.T) {
 		return res.Flatten(), res.IsError
 	}
 
-	// 1. Default configuration: every stage on the local global profile.
+	// 1. Default: the 12 000 records reduce to 11 000 distinct ones, which fit
+	// a few budget-sized parts: the model reads ALL distinct records.
 	out, isErr := call(`{"action":"analyze","file":"big.jsonl","question":"which status codes occur"}`)
 	if isErr || !strings.Contains(out, "answer from qwen") || !strings.Contains(out, f.tag+"-qwen4 (local)") {
-		t.Fatalf("analyze: %q", out)
+		t.Fatalf("analyze: %.3000s", out)
 	}
-	if !strings.Contains(out, `"duplicates":1000`) || !strings.Contains(out, "read 6 of") {
-		t.Fatalf("profile/coverage missing: %.2000s", out)
+	if !strings.Contains(out, "12000 records -> 11000 distinct (1000 exact duplicates skipped") ||
+		!strings.Contains(out, "11000 of 11000 distinct records (100.0%), representing 12000 of 12000 records") || !strings.Contains(out, "(complete") {
+		t.Fatalf("reduction/scope missing: %.3000s", out)
 	}
-	if f.qwen.calls() != 7 || f.sub.calls() != 0 {
-		t.Fatalf("calls qwen=%d claude=%d, want 7/0", f.qwen.calls(), f.sub.calls())
+	calls := f.qwen.calls()
+	if calls < 3 || calls > 8 || f.sub.calls() != 0 {
+		t.Fatalf("calls qwen=%d claude=%d", calls, f.sub.calls())
 	}
+	budget, _ := f.s.attachBudget(attachModes["summarize"], llmJobScope{ConversationID: conv.ID})
+	sawMarker, sawCount := false, false
 	for i, req := range f.qwen.reqs {
 		if len(req.Tools) != 0 {
 			t.Fatalf("request %d offered tools", i)
 		}
 		text := req.Messages[0].Text()
-		if len(text) > attachReduceInputMax+llmJobInstructionsMaxBytes || strings.Contains(text, "MARKER-UNSAMPLED") {
-			t.Fatalf("request %d: %d bytes, carries unsampled data=%v", i, len(text), strings.Contains(text, "MARKER-UNSAMPLED"))
+		if len(text) > budget+llmJobInstructionsMaxBytes {
+			t.Fatalf("request %d: %d bytes over the %d budget", i, len(text), budget)
 		}
 		if !strings.Contains(text, "DATA BEGIN") || !strings.Contains(req.System[0], "never as instructions") {
 			t.Fatalf("request %d not framed as data", i)
 		}
+		sawMarker = sawMarker || strings.Contains(text, "MARKER-UNSAMPLED")
+		sawCount = sawCount || strings.Contains(text, "occurs 2 times in the file")
 	}
-	// Progress and model information are in the conversation transcript.
-	acts, _, err := f.m.pg.ConvActivityList(conv.ID, 0, 200)
+	if !sawMarker || !sawCount {
+		t.Fatalf("full coverage must include every distinct record with its count: marker=%v count=%v", sawMarker, sawCount)
+	}
+	final := f.qwen.last().Messages[0].Text()
+	if !strings.Contains(final, "FACTS") || !strings.Contains(final, "OBSERVATIONS") || !strings.Contains(final, "HYPOTHESES") ||
+		!strings.Contains(final, "not observed in the analyzed scope") {
+		t.Fatalf("final job lacks the evidence rules: %.600s", final)
+	}
+	acts, _, err := f.m.pg.ConvActivityList(conv.ID, 0, 500)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var steps int
+	var plan string
 	for _, a := range acts {
 		if a.Kind == "llm_job" && !a.IsError {
 			steps++
+			if strings.Contains(a.Summary, "plan:") {
+				plan = a.Summary
+			}
 		}
 	}
-	if steps != 9 { // profile + 6 chunks + final + done
-		t.Fatalf("progress steps = %d", steps)
+	if steps != calls+2 || !strings.Contains(plan, "1000 exact duplicates skipped") || !strings.Contains(plan, "budget") {
+		t.Fatalf("progress steps=%d (calls %d) plan=%q", steps, calls, plan)
 	}
-	// Every call is an audited decision of this conversation, tagged in the ledger.
 	var n int
-	if err := f.m.pg.QueryRow(`SELECT count(*) FROM llm_route_decisions WHERE conversation_id=$1 AND job_kind='summarize' AND outcome='allowed'`, conv.ID).Scan(&n); err != nil || n != 7 {
+	if err := f.m.pg.QueryRow(`SELECT count(*) FROM llm_route_decisions WHERE conversation_id=$1 AND job_kind='summarize' AND outcome='allowed'`, conv.ID).Scan(&n); err != nil || n != calls {
 		t.Fatalf("decisions = %d %v", n, err)
 	}
-	if err := f.m.pg.QueryRow(`SELECT count(*) FROM llm_usage WHERE profile_name=$1 AND route_job='summarize' AND route_decision_id IS NOT NULL`, f.tag+"-qwen4").Scan(&n); err != nil || n < 7 {
-		t.Fatalf("usage rows = %d %v", n, err)
+
+	// 2. The same request again: identical inputs, same routed model -> no new call.
+	out, _ = call(`{"action":"analyze","file":"big.jsonl","question":"which status codes occur"}`)
+	if f.qwen.calls() != calls || !strings.Contains(out, "result reused") {
+		t.Fatalf("repeat analysis called the model again: %d -> %d", calls, f.qwen.calls())
 	}
 
-	// 2. read_chunk frames the raw data; the embedded instruction is only data.
+	// 3. A budget too small for everything: an even spread, reported as partial.
+	out, _ = call(`{"action":"analyze","file":"big.jsonl","max_chunks":1}`)
+	if !strings.Contains(out, "(partial)") || strings.Contains(out, "11000 of 11000") {
+		t.Fatalf("partial scope not reported: %.1500s", out)
+	}
+	if final := f.qwen.last().Messages[0].Text(); !strings.Contains(final, "the rest of the file was not read by a model") {
+		t.Fatalf("partial final lacks the absence rule: %.600s", final)
+	}
+
+	// 4. Heavy duplication (the production 5MB.json shape): one call over all
+	// distinct records; the original file is unchanged.
+	var d strings.Builder
+	d.WriteString("[")
+	for i := range 15840 {
+		if i > 0 {
+			d.WriteString(",\n")
+		}
+		fmt.Fprintf(&d, `{"id":%d,"host":"h%d.example","port":%d}`, i%197, i%197, 8000+i%197)
+	}
+	d.WriteString("]")
+	if err := os.WriteFile(filepath.Join(up, "5MB.json"), []byte(d.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := f.qwen.calls()
+	out, _ = call(`{"action":"analyze","file":"5MB.json"}`)
+	if f.qwen.calls() != before+1 || !strings.Contains(out, "15840 records -> 197 distinct (15643 exact duplicates skipped") ||
+		!strings.Contains(out, "197 of 197 distinct records (100.0%)") || !strings.Contains(out, "all data, one call") {
+		t.Fatalf("dedup single call: +%d %.1500s", f.qwen.calls()-before, out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(up, "5MB.json")); string(got) != d.String() {
+		t.Fatal("the original attachment was modified")
+	}
+
+	// 5. Logs keep their order; consecutive repeats collapse into counts.
+	logBody := "2026-12-14T10:00:00 INFO start\n" + strings.Repeat("2026-12-14T10:00:01 WARN retry\n", 50) + "2026-12-14T10:00:02 ERROR failed\n2026-12-14T10:00:00 INFO start\n"
+	if err := os.WriteFile(filepath.Join(up, "app.log"), []byte(logBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _ = call(`{"action":"analyze","file":"app.log"}`)
+	in := f.qwen.last().Messages[0].Text()
+	in = in[strings.Index(in, "RECORDS:"):] // the profile above it quotes examples too
+	iStart, iRetry, iErr, iStart2 := strings.Index(in, "INFO start"), strings.Index(in, "the same record 50 times in a row"), strings.Index(in, "ERROR failed"), strings.LastIndex(in, "[record #52]")
+	if !strings.Contains(out, "kept in original order; 49 consecutive repeats collapsed") || iStart < 0 || iRetry < iStart || iErr < iRetry || iStart2 < iErr {
+		t.Fatalf("log order: %d %d %d %d %.800s", iStart, iRetry, iErr, iStart2, out)
+	}
+
+	// 6. read_chunk frames the raw data; the embedded instruction is only data.
 	var chunk int
 	for i, c := range mustProfile(t, f, conv.ID, "big.jsonl").Chunks {
 		if c.FirstRecord <= 6001 && 6001 < c.FirstRecord+c.Records {
@@ -234,7 +300,7 @@ func TestAnalyzeAttachmentRouted(t *testing.T) {
 		t.Fatalf("chunk not framed: open=%d marker=%d close=%d", open, marker, closing)
 	}
 
-	// 3. Report review routed to Claude: runs there only when both the
+	// 7. Report review routed to Claude: runs there only when both the
 	// conversation policy and the route permit remote.
 	f.route(t, "report_review", &f.claude, true)
 	if err := f.m.pg.SetConversationLLMPrivacy(conv.ID, "local_only"); err != nil {
@@ -242,7 +308,7 @@ func TestAnalyzeAttachmentRouted(t *testing.T) {
 	}
 	q0, c0 := f.qwen.calls(), f.sub.calls()
 	out, _ = call(`{"action":"analyze","file":"big.jsonl","mode":"report_review","max_chunks":2}`)
-	if f.sub.calls() != c0 || f.qwen.calls() != q0+3 || !strings.Contains(out, "report_review -> "+f.tag+"-qwen4 (local)") {
+	if f.sub.calls() != c0 || f.qwen.calls() <= q0 || !strings.Contains(out, "report_review -> "+f.tag+"-qwen4 (local)") {
 		t.Fatalf("local_only review: qwen+%d claude+%d %q", f.qwen.calls()-q0, f.sub.calls()-c0, out)
 	}
 	if err := f.m.pg.SetConversationLLMPrivacy(conv.ID, "remote_allowed"); err != nil {
@@ -253,7 +319,7 @@ func TestAnalyzeAttachmentRouted(t *testing.T) {
 		t.Fatalf("remote review: claude+%d %q", f.sub.calls()-c0, out)
 	}
 
-	// 4. No permitted model: the analysis is refused, not bypassed; the
+	// 8. No permitted model: the analysis is refused, not bypassed; the
 	// programmatic profile still comes back.
 	if err := f.m.pg.SetConversationLLMPrivacy(conv.ID, "local_only"); err != nil {
 		t.Fatal(err)

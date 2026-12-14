@@ -133,6 +133,10 @@ type Profile struct {
 // Analyze reads r (size bytes, from a file named name) and returns its profile.
 // chunkBytes <= 0 uses DefaultChunkBytes.
 func Analyze(r io.Reader, name string, size int64, chunkBytes int) (*Profile, error) {
+	return analyzeWith(r, name, size, chunkBytes, nil)
+}
+
+func analyzeWith(r io.Reader, name string, size int64, chunkBytes int, collect func(uint64, func() string)) (*Profile, error) {
 	f, err := FormatForName(name)
 	if err != nil {
 		return nil, err
@@ -154,6 +158,7 @@ func Analyze(r io.Reader, name string, size int64, chunkBytes int) (*Profile, er
 		return nil, err
 	}
 	a := &analyzer{p: p, br: br, cr: cr, dd: newDeduper()}
+	a.dd.collect = collect
 	switch f {
 	case JSON:
 		err = a.json()
@@ -315,6 +320,9 @@ type dupInfo struct {
 }
 
 type deduper struct {
+	// collect, when set, sees every record's normalized hash in file order
+	// with its text (views.go builds the unique and run views from it).
+	collect  func(h uint64, text func() string)
 	seen     map[uint64]*dupInfo
 	preview  map[uint64]string
 	full     bool
@@ -335,6 +343,9 @@ func (d *deduper) add(key []byte, preview func() string) {
 	d.hasher.Reset()
 	_, _ = d.hasher.Write(key)
 	h := d.hasher.Sum64()
+	if d.collect != nil {
+		d.collect(h, preview)
+	}
 	if e, ok := d.seen[h]; ok {
 		e.count++
 		d.dups++

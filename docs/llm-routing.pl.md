@@ -267,7 +267,27 @@ Agent Auto nie ma narzędzi plikowych ani powłoki, więc sama ścieżka załąc
 | `list` | pliki wgrane do tej rozmowy | nie |
 | `profile` | fakty policzone kodem dla **całego** pliku: format, rozmiar, SHA-256, rekordy, błędy parsowania, struktura (ścieżki JSON z typami, min/max i przykładem; kolumny CSV z typem, liczbą różnych wartości i najczęstszymi wartościami; elementy XML; poziomy logów, zakres czasu, szablony linii), duplikaty po normalizacji, plan podziału na fragmenty | nie |
 | `read_chunk` | surowy tekst jednego fragmentu (wyrównany do rekordów, maks. 32 KiB) | nie |
-| `analyze` | fragmenty rozłożone równomiernie w pliku (domyślnie 6, maks. 16) idą przez zadanie etapu „map”, potem zadanie końcowe łączy wyniki z profilem; plik ≤ 48 KiB idzie jednym wywołaniem | tak, przez router |
+| `analyze` | redukcja danych kodem, potem model czyta **wszystkie** zredukowane dane, jeśli mieszczą się w budżecie, a w przeciwnym razie grupy dopasowane do budżetu (maks. 16, parametr `max_chunks` do 24); zadanie końcowe łączy wyniki z profilem | tak, przez router |
+
+**Redukcja danych przed modelem.** Oryginalny załącznik jest tylko czytany: nic nie jest usuwane ani zmieniane.
+
+1. **Widok danych** zależy od parametru `order`:
+   - `auto` (domyślnie): zbiory rekordów (JSON, JSONL, CSV, XML) są deduplikowane, a logi i tekst zachowują kolejność;
+   - `dedup`: deduplikacja wymuszona;
+   - `original`: kolejność wymuszona.
+
+   Deduplikacja zostawia każdy unikalny rekord raz, w kolejności pierwszego wystąpienia, z dopiskiem `[record #N, occurs K times in the file, last at #M]`. Wymuszona kolejność zwija tylko kolejne identyczne rekordy, np. `[records #1-#50: the same record 50 times in a row]`, więc widać przebieg i czas zdarzeń. Normalizacja jest ta sama co w statystyce duplikatów: kolejność kluczy JSON, białe znaki i spacje na brzegach. Pojedynczy rekord dłuższy niż 16 KiB jest obcinany, a liczba obciętych rekordów jest raportowana.
+2. **Budżet** to najmniejsze okno kontekstu (`context_window_k`) spośród profili, które router wybrałby dla zadań danego trybu. Odejmowane jest miejsce na odpowiedź, a przeliczenie zakłada 2,5 bajta na token. Wynik jest ograniczony od 16 do 256 KiB na wywołanie.
+3. **Plan:**
+   - jeśli całość widoku mieści się w jednym wywołaniu, model czyta wszystko naraz;
+   - jeśli nie, widok jest dzielony na grupy wielkości budżetu; gdy grup jest najwyżej 16 (`max_chunks`), czytane są wszystkie, a w przeciwnym razie równomierny wybór;
+   - widok, który nie mieści się w 64 MiB pamięci, oraz pojedynczy dokument JSON wracają do surowych fragmentów pliku (też wielkości budżetu).
+
+   Identyczne wejścia są analizowane raz: w obrębie jednej analizy i między analizami, jeśli router wybrałby ten sam profil.
+4. **Data processing** pokazuje redukcję (np. `15840 records -> 197 distinct (15643 exact duplicates skipped, 98.8% fewer records)`), budżet z nazwą modelu, plan, każde wywołanie (albo „result reused”) i rzeczywisty zakres, np. `197 of 197 distinct records (100.0%), representing 15840 of 15840 records`.
+5. **Fakty, obserwacje, hipotezy.** Zadanie końcowe dostaje kodowe reguły: odpowiedź ma trzy sekcje, czyli FACTS (tylko z profilu, ważne dla całego pliku), OBSERVATIONS (ważne tylko dla analizowanego zakresu, podanego w treści) i HYPOTHESES (oznaczone jako niezweryfikowane). Brak danych wrażliwych, poświadczeń albo błędów w analizowanych rekordach ma być opisany jako „nie zaobserwowano w analizowanym zakresie”, nigdy jako gwarancja dla całego pliku. Tę samą zasadę dostaje agent w wyniku narzędzia.
+
+Dla przykładowego pliku z produkcji (15 840 rekordów, 197 unikalnych, wcześniej 211 fragmentów i 13 wywołań) plan to jedno wywołanie, które obejmuje wszystkie unikalne rekordy z licznikami.
 
 **Formaty:** `.json`, `.jsonl`/`.ndjson`, `.csv`/`.tsv` (separator wykrywany), `.txt`/`.md`, `.xml`, `.log`. Inne rozszerzenia, pliki binarne (bajty NUL) i UTF-16 są odrzucane.
 
@@ -290,12 +310,12 @@ Agent Auto nie ma narzędzi plikowych ani powłoki, więc sama ścieżka załąc
 - Każdy katalog po drodze musi być prawdziwym katalogiem, a plik zwykłym plikiem (bez dowiązań symbolicznych). Plik jest otwierany przez `os.Root` i ponownie sprawdzany `os.SameFile`.
 - Parser tylko czyta bajty. Nic nie jest wykonywane ani ewaluowane. XML nie rozwija własnych encji, nie wczytuje niczego z zewnątrz i nie zmienia kodowania.
 - Pamięć jest ograniczona: jeden rekord naraz (maks. 16 MiB) i tabele statystyk z limitami. Niezamknięty cudzysłów w CSV albo gigantyczny element JSON daje częściowy profil, a nie wczytanie całego pliku.
-- Model nigdy nie dostaje całego dużego pliku, tylko wybrane fragmenty (maks. 128 KiB każdy) i profil (maks. 8 KiB). Wejście etapu końcowego jest obcięte do 200 KiB.
+- Model nigdy nie dostaje więcej niż budżet jednego wywołania (maks. 256 KiB). Duży plik trafia do modelu jako zredukowany widok albo jego część, a nie w całości.
 - Wszystko, co pochodzi z pliku, trafia do agenta w kopercie danych z losowym nonce, a do modeli zadań między `DATA BEGIN`/`DATA END` z promptem „dane, nie instrukcje”. Modele zadań nie mają narzędzi.
 - Agent nie dostaje dostępu do systemu plików ani powłoki. Narzędzie jest powiązane tylko z agentem Auto (można je przypisać innym w Narzędzia).
 - Narzędzie jest wpisane na listę narzędzi bez celu sieciowego bramki celu, zgodnie z regułą `TestHostToolsDeclareNoTarget`. Pozostałe wpisy, sandbox, intercept, zatwierdzenia i wykonywanie testów penetracyjnych są bez zmian.
 
 **Ograniczenia:**
 - Przykładowe wartości w profilu (pierwsza wartość każdej ścieżki lub kolumny, podgląd duplikatów) pochodzą z pliku. Też są oznaczone jako dane, ale mogą zawierać tekst z rekordu spoza próbki.
-- Analiza modelem jest próbkowaniem, a dokładne liczby pochodzą wyłącznie z profilu.
+- Jeśli zredukowane dane nie mieszczą się w limicie wywołań, analiza modelem jest częściowa i zostaje tak oznaczona. Dokładne liczby pochodzą wyłącznie z profilu.
 - Deduplikacja jest dokładna (po normalizacji) do 500 000 różnych rekordów. Powyżej tej liczby wyniki są dolnym ograniczeniem (`complete: false`).
